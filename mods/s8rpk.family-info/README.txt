@@ -2,11 +2,13 @@ S8FamilyInfo 0.1.0 — C# JIT 모드 소스 (실험판)
 
 대상: SAN8RPK.exe PE timestamp 69A67ED1, 모드매니저 공개 API 23.
 .NET 10 SDK 및 실제 게임 scripts/S8.Scripting.dll 필요.
-이 ZIP에는 빌드된 DLL이 없습니다. 컴파일 및 게임 실행 검증은 수행하지 않았습니다.
+빌드된 DLL은 포함하지 않습니다. 컴파일 및 게임 실행 검증은 수행하지 않았습니다.
 
-빌드 (PowerShell):
-  powershell -ExecutionPolicy Bypass -File .\build.ps1 -GameDir "D:\Games\SAN8RPK"
-실제 게임 설치 폴더를 지정하십시오. dist\s8rpk.family-info 폴더를 게임 scripts\mods\ 아래 복사합니다.
+빌드:
+  1. 게임 scripts\S8.Scripting.dll을 저장소 mods\S8.Scripting.dll로 한 번 복사합니다.
+  2. 이 폴더의 build.cmd를 더블클릭합니다. 경로 인자 입력은 필요 없습니다.
+  3. 빌드 성공 후 dist\s8rpk.family-info 폴더를 게임 scripts\mods\ 아래 복사합니다.
+SDK DLL은 배포 폴더에 복사하지 않습니다. 모드매니저 SDK 갱신 시 공용 DLL도 갱신하십시오.
 게임 재시작 후 환경설정에서 모드 활성 여부를 확인하고 세이브를 불러옵니다.
 게임 우측 상단 톱니 → 기능 → 가족정보 및 임신 슬롯.
 

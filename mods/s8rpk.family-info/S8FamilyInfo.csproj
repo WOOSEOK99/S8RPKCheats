@@ -8,12 +8,12 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="S8.Scripting">
-      <HintPath>$(GameDir)/scripts/S8.Scripting.dll</HintPath>
+      <HintPath>$(MSBuildProjectDirectory)/../S8.Scripting.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <None Update="mod.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="CheckSdk" BeforeTargets="ResolveReferences">
-    <Error Condition="!Exists('$(GameDir)/scripts/S8.Scripting.dll')" Text="Set GameDir to the game folder containing scripts/S8.Scripting.dll." />
+    <Error Condition="!Exists('$(MSBuildProjectDirectory)/../S8.Scripting.dll')" Text="Copy the game's scripts/S8.Scripting.dll to the repository mods folder." />
   </Target>
 </Project>
