@@ -1,0 +1,10 @@
+{
+  "id": "s8rpk.family-info",
+  "name": "가족정보 및 임신 슬롯",
+  "version": "0.1.0",
+  "apiVersion": 23,
+  "gameBuild": "69A67ED1",
+  "runtime": "jit",
+  "entry": "S8FamilyInfo.dll",
+  "type": "S8FamilyInfo.FamilyMod"
+}

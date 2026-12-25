@@ -1,0 +1,9 @@
+{
+  "id": "s8.night-ap",
+  "name": "야간 추가 행동력",
+  "version": "0.2.0",
+  "apiVersion": 23,
+  "runtime": "jit",
+  "entry": "S8.LuaHost.dll",
+  "type": "S8.LuaHost.LuaMod"
+}
