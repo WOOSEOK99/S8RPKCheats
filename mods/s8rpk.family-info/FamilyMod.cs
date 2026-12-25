@@ -1,199 +1,816 @@
 using S8.Scripting;
 using static S8FamilyInfo.FamilyMemory;
+using static S8FamilyInfo.FamilyScreen;
 
 namespace S8FamilyInfo;
 
 public sealed class FamilyMod : ScriptMod
 {
+    private const long CanvasDrainCooldownMs = 650;
+
     private UiScene? scene;
     private DialogComponent? form;
+    private GameCanvas? canvas;
+    private FamilyScreen? screen;
+    private UiScene? rosterScene;
+
+    private readonly PortraitLoader portraits = new();
+
     private Snapshot? snapshot;
+    private readonly Dictionary<ulong, OfficerInfo> infoByAddress = [];
+    private readonly Dictionary<ushort, OfficerInfo> infoById = [];
     private SwapRequest? pending;
-    private int spousePage, childPage;
+
+    private int spousePage;
+    private int selectedSpouseIndex;
+    private int childPage;
+    private bool allChildrenMode;
+
     private string status = "";
+    private int statusKind = StatusNeutral;
     private bool writesLocked;
     private ulong lockedSession;
+    private long lastCanvasClosedTick;
+    private bool closing;
 
-    protected override void OnLoad() => AddMenu(MenuSurface.Function, "가족정보 및 임신 슬롯", Open);
+    protected override void OnLoad()
+    {
+        // Preserves the existing MenuSurface.Function entry point (no conflict with Pungun or other mods).
+        AddMenu(MenuSurface.Function, "가족정보 및 임신 슬롯", Open);
+        World.SessionEnded += OnSessionEnded;
+        World.ProtagonistChanged += OnProtagonistChanged;
+    }
+
+    private void OnSessionEnded(ulong sessionId) => InvalidateSessionState();
+    private void OnProtagonistChanged(GameObject protagonist) => InvalidateSessionState();
+
+    private void InvalidateSessionState()
+    {
+        pending = null;
+        snapshot = null;
+        infoByAddress.Clear();
+        infoById.Clear();
+        portraits.Clear();
+        if (form != null && !closing)
+        {
+            closing = true;
+            try { form.Close(false); } catch { }
+            Cleanup();
+        }
+    }
 
     private void Open()
     {
-        if (scene != null) return;
-        spousePage = childPage = 0;
+        if (scene != null)
+            return;
+
+        spousePage = 0;
+        selectedSpouseIndex = 0;
+        childPage = 0;
+        allChildrenMode = false;
         pending = null;
+        closing = false;
+
         Refresh();
+
         scene = new UiScene();
         try
         {
             form = scene.Create("FamilyInfo");
             form.Clicked = Click;
-            form.Show(DialogKind.Form, "가족정보 및 임신 슬롯", Rows(),
-                caption: "배우자를 선택하고 슬롯을 누른 뒤 교체 확인을 누르십시오.");
+            form.Closing = (_, _) => Cleanup();
+            form.Resumed = OnFormResumed;
+
+            var initialState = BuildViewState();
+            form.Show(DialogKind.Form,
+                "가족정보 및 임신 슬롯 — [▶ 화면 표시] 또는 아무 버튼을 누르면 초상화 화면이 고정됩니다",
+                BuildInitialRows(initialState, overlayPending: true),
+                confirmCloses: true,
+                caption: "배우자를 선택하고 슬롯을 고른 뒤 교체 확인을 누르십시오.");
+
+            form.HideFormDecoration();
+            ApplyButtonBounds(form);
+
+            // IMPORTANT: Do NOT call GameCanvas.OpenOverDialog() here!
+            // DialogComponent.Show() enqueues dialog creation asynchronously (native_ui.cpp:954, 1682).
+            // Calling OpenOverDialog() inside Open() captures FunctionMenu (0x2701888) as canvas->shrine,
+            // so native_canvas.inl:804 hides the canvas on Frame 2 when the Form takes focus.
+            // OpenOverDialog() is attached inside Click() once the Form dialog actually holds focus.
         }
-        catch
+        catch (Exception e)
         {
+            Log($"화면 열기 실패: {e.Message}");
             Cleanup();
             throw;
         }
     }
+
+    private bool TryAttachCanvas()
+    {
+        if (canvas != null && screen != null)
+            return false;
+
+        if (lastCanvasClosedTick != 0 && Environment.TickCount64 - lastCanvasClosedTick < CanvasDrainCooldownMs)
+        {
+            SetStatus("이전 화면 정리 중입니다. 잠시 후 다시 눌러주십시오.", StatusNeutral);
+            return false;
+        }
+
+        var view = new GameCanvas();
+        bool opened = false;
+        try
+        {
+            opened = view.OpenOverDialog();
+        }
+        catch (EngineCallException e)
+        {
+            Log($"OpenOverDialog 실패: {e.Message}");
+            opened = false;
+        }
+
+        if (!opened)
+        {
+            SetStatus("전용 화면을 열 수 없습니다. 잠시 후 다시 눌러주십시오.", StatusError);
+            return false;
+        }
+
+        canvas = view;
+        try
+        {
+            screen = new FamilyScreen(canvas, form!, portraits, Context.GameDirectory, World);
+            screen.Build();
+            return true;
+        }
+        catch (Exception e)
+        {
+            Log($"전용 화면 구성 실패: {e.Message}");
+            CloseCanvasOnly();
+            SetStatus($"전용 화면 구성 실패: {e.Message}", StatusError);
+            return false;
+        }
+    }
+
     private void Refresh()
     {
         pending = null;
         snapshot = null;
+        infoByAddress.Clear();
+        infoById.Clear();
+
         try
         {
-            if (writesLocked && World.SessionId != lockedSession) writesLocked = false;
+            if (writesLocked && World.SessionId != lockedSession)
+                writesLocked = false;
+
             snapshot = new FamilyMemory(World).Capture();
-            spousePage = Math.Clamp(spousePage, 0, Math.Max(0, snapshot.Spouses.Length - 1));
+            BuildOfficerInfoCache(snapshot);
+
+            int spouseCount = snapshot.Spouses.Length;
+            selectedSpouseIndex = Math.Clamp(selectedSpouseIndex, 0, Math.Max(0, spouseCount - 1));
+            spousePage = spouseCount == 0 ? 0 : selectedSpouseIndex / SpousesPerPage;
             childPage = 0;
-            status = snapshot.Slots is null ? $"임신 테이블 확인 실패: {snapshot.SlotError}" : "조회 완료";
+
+            if (snapshot.Slots is null)
+                SetStatus($"임신 테이블 확인 실패: {snapshot.SlotError}", StatusError);
+            else
+                SetStatus("조회 완료", StatusSuccess);
         }
         catch (Exception e)
         {
-            status = $"조회 실패: {e.Message}";
+            SetStatus($"조회 실패: {e.Message}", StatusError);
         }
-        if (writesLocked) status = "이 판의 쓰기 차단: 이전 원복 확인 실패";
+
+        if (writesLocked)
+            SetStatus("이 판의 쓰기 차단: 이전 원복 확인 실패 (저장하지 마십시오)", StatusError);
+
         Log(status);
     }
-    private Person? Selected => snapshot is { } s && spousePage >= 0 && spousePage < s.Spouses.Length
-        ? s.Spouses[spousePage] : null;
-    private string Name(ushort id)
+
+    private void BuildOfficerInfoCache(Snapshot s)
     {
-        if (id == 0) return "없음";
+        ushort? currentYear = null;
+        try { currentYear = World.Date?.Year; } catch { }
+
+        Officer? heroHandle = null;
+        try { heroHandle = World.PlayerOfficer; } catch { }
+
+        OfficerInfo MakeInfo(Person p, bool isHero)
+        {
+            string? rawName = null;
+            bool isLive = false;
+            try
+            {
+                var comp = World.TryGetOfficer(p.Id)?.GetComponent<OfficerComponent>();
+                if (comp is { IsBound: true })
+                {
+                    isLive = true;
+                    if (!string.IsNullOrWhiteSpace(comp.Name))
+                        rawName = comp.Name;
+                }
+            }
+            catch { }
+
+            bool hasName = !string.IsNullOrWhiteSpace(rawName);
+            string displayName = hasName ? rawName! : $"미등장·ID {p.Id}";
+
+            string age = "나이 미확인";
+            if (currentYear.HasValue && p.Birth > 0 && currentYear.Value >= p.Birth)
+                age = $"{currentYear.Value - p.Birth}세";
+
+            string intimacy = isHero ? "-" : "미확인";
+            if (!isHero && heroHandle.HasValue)
+            {
+                try { intimacy = $"{heroHandle.Value.Intimacy(World.Officer(p.Id))}"; }
+                catch { }
+            }
+
+            ushort face = p.Face;
+            if ((face == 0 || face == 0xFFFF) && isLive)
+            {
+                try
+                {
+                    var comp = World.TryGetOfficer(p.Id)?.GetComponent<OfficerComponent>();
+                    if (comp is { IsBound: true })
+                        face = MemoryAccess.Read<ushort>(comp.Memory.Offset(0x2E));
+                }
+                catch { }
+            }
+
+            return new OfficerInfo(p.Id, displayName, hasName, age, intimacy,
+                p.Birth, p.Appearance, p.Death, face, isLive);
+        }
+
+        void AddPerson(Person p, bool isHero = false)
+        {
+            var info = MakeInfo(p, isHero);
+            infoByAddress[p.Address] = info;
+            infoById[p.Id] = info;
+        }
+
+        AddPerson(s.Hero, isHero: true);
+        foreach (var sp in s.Spouses) AddPerson(sp);
+        foreach (var ch in s.Children) AddPerson(ch);
+    }
+
+    private Person? SelectedSpouse => snapshot is { } s && selectedSpouseIndex >= 0 && selectedSpouseIndex < s.Spouses.Length
+        ? s.Spouses[selectedSpouseIndex]
+        : null;
+
+    private string OfficerName(ushort id)
+    {
+        if (id == 0)
+            return "없음";
+        if (infoById.TryGetValue(id, out var cached))
+            return cached.Name;
         try
         {
             var name = World.TryGetOfficer(id)?.GetComponent<OfficerComponent>()?.Name;
-            if (!string.IsNullOrWhiteSpace(name)) return name;
-        }
-        catch { /* unborn or absent officer: preserve the ID */ }
-        return $"ID {id}";
-    }
-    private string OfficerInfo(Person p)
-    {
-        string age = "미확인";
-        var year = World.Date?.Year;
-        if (year.HasValue && p.Birth > 0 && year.Value >= p.Birth) age = $"{year.Value - p.Birth}세";
-        string affinity = "미확인";
-        try
-        {
-            var hero = World.PlayerOfficer;
-            var spouse = World.Officer(p.Id);
-            affinity = $"{hero.Intimacy(spouse)}";
+            if (!string.IsNullOrWhiteSpace(name))
+                return name;
         }
         catch { }
-        return $"{Name(p.Id)} (ID {p.Id}) / {age} / 친밀 {affinity}";
+        return $"ID {id}";
     }
-    private string SlotText(Slot slot)
+
+    private OfficerInfo? OfficerInfoById(ushort id) => id == 0 ? null : infoById.GetValueOrDefault(id);
+
+    private string OtherParentName(Snapshot s, Person child)
     {
-        string person = Name(slot.SpouseId);
-        string months = slot.Flag == 1 && slot.Months is >= 1 and <= 12 ? $"{slot.Months}개월" : "-";
-        string child = slot.ChildId != 0 ? $" / 자녀 {Name(slot.ChildId)}" : "";
-        return $"{person} / {slot.State} / 가능성 {slot.Chance} / 출산 {months}{child}";
+        ulong otherAddr = child.Father == s.Hero.Address ? child.Mother : child.Father;
+        if (otherAddr == 0)
+            return "미확인";
+        return infoByAddress.TryGetValue(otherAddr, out var info) ? info.Name : "기타";
     }
-    private List<UiRow> Rows()
+
+    private ViewState BuildViewState()
     {
         var s = snapshot;
-        var p = Selected;
-        Person[] children = s is not null && p is not null ? ChildrenOf(s, p) : [];
-        int childPages = Math.Max(1, (children.Length + 1) / 2);
-        childPage = Math.Clamp(childPage, 0, childPages - 1);
-        string childText = s is null || p is null ? "확인 불가" : children.Length == 0 ? "없음" :
-            string.Join(" / ", children.Skip(childPage * 2).Take(2).Select(c => $"{Name(c.Id)}({c.Birth}년생, ID {c.Id})"));
-        string occupancy = p is null || s?.Slots is null ? "확인 불가" :
-            string.Join(", ", s.Slots.Where(x => x.SpouseId == p.Id).Select(x => $"{x.Index + 1}번"));
-        if (occupancy == "") occupancy = "슬롯 밖 (등록 필요)";
-        var rows = new List<UiRow>
+        if (s is null)
         {
-            new(1, "배우자", s is null ? "확인 불가" : $"{Name(s.Hero.Id)} / 총 {s.Spouses.Length}명 / { (p is null ? 0 : spousePage + 1) } / {s.Spouses.Length}", Enabled:false),
-            new(2, "이전 배우자", "이전"),
-            new(3, "다음 배우자", "다음"),
-            new(4, "선택 배우자", p is null ? "-" : OfficerInfo(p), Enabled:false),
-            new(5, "임신 슬롯", occupancy, Enabled:false),
-            new(6, "자녀 / 다음 쪽", $"{children.Length}명 ({childPage + 1}/{childPages})  {childText}"),
-        };
-        for (int i = 0; i < 3; i++)
-            rows.Add(new UiRow(10 + i, $"슬롯 {i + 1} 선택", s?.Slots is { Length: 3 } slots ? SlotText(slots[i]) : "확인 불가"));
-        rows.Add(new UiRow(20, "교체 확인", pending is { } q ? $"{q.Index + 1}번 -> {Name(q.NewId)} (가능성 0%로 초기화)" : "슬롯을 먼저 선택"));
-        rows.Add(new UiRow(21, "새로고침 / 선택취소", "다시 읽기"));
-        rows.Add(new UiRow(22, "상태", status.Length > 112 ? status[..112] : status, Enabled:false));
-        return rows;
+            var emptySlots = Enumerable.Range(0, SlotCount)
+                .Select(i => new SlotCardData(i, false, 0, "확인 불가", 0, "미확인", "-", "-", "자녀: -", false, false))
+                .ToArray();
+            return new ViewState(
+                Hero: null,
+                TotalSpouses: 0,
+                TotalChildren: 0,
+                ActiveSlots: 0,
+                HasSlots: false,
+                VisibleSpouses: [],
+                SpousePage: 0,
+                SpousePages: 1,
+                AllChildrenMode: allChildrenMode,
+                ChildHeader: allChildrenMode ? "전체 자녀 목록" : "선택 배우자 자녀",
+                ChildSubCount: "조회 실패",
+                VisibleChildren: [],
+                ChildPage: 0,
+                ChildPages: 1,
+                Slots: emptySlots,
+                SwapPreview: "대상을 확인할 수 없습니다.",
+                SwapHint: "새로고침을 눌러 다시 조회하십시오.",
+                StatusText: status,
+                StatusKind: statusKind,
+                HasPendingSwap: false,
+                HasSelectedSpouse: false,
+                SelectedSpouseName: "");
+        }
+
+        var heroInfo = infoByAddress.GetValueOrDefault(s.Hero.Address);
+        int spousePages = Math.Max(1, (s.Spouses.Length + SpousesPerPage - 1) / SpousesPerPage);
+        spousePage = Math.Clamp(spousePage, 0, spousePages - 1);
+
+        var visibleSpouses = s.Spouses
+            .Skip(spousePage * SpousesPerPage)
+            .Take(SpousesPerPage)
+            .Select((sp, localIdx) =>
+            {
+                int globalIdx = spousePage * SpousesPerPage + localIdx;
+                var info = infoByAddress[sp.Address];
+                var kids = ChildrenOf(s, sp);
+                string kidSummary = kids.Length == 0
+                    ? "없음"
+                    : string.Join(", ", kids.Take(3).Select(k => OfficerName(k.Id)))
+                      + (kids.Length > 3 ? $" 외 {kids.Length - 3}명" : "");
+
+                var slot = s.Slots?.FirstOrDefault(x => x.SpouseId == sp.Id);
+                string slotBadge;
+                string stateText;
+                int badgeKind;
+
+                if (s.Slots is null)
+                {
+                    slotBadge = "슬롯 미확인";
+                    stateText = "임신 테이블 확인 불가";
+                    badgeKind = BadgeUnknown;
+                }
+                else if (slot is null)
+                {
+                    slotBadge = "슬롯 밖";
+                    stateText = "임신 슬롯 미등록";
+                    badgeKind = BadgeOffSlot;
+                }
+                else
+                {
+                    slotBadge = $"슬롯 {slot.Index + 1}";
+                    string months = slot.Flag == 1 && slot.Months is >= 1 and <= 12 ? $" · 잔여 {slot.Months}개월" : "";
+                    stateText = $"{slot.State} · 가능성 {slot.Chance}{months}";
+                    badgeKind = slot.State switch
+                    {
+                        "임신 중" => BadgePregnant,
+                        "출산 완료" => BadgeBorn,
+                        "비임신" => BadgeReady,
+                        _ => BadgeUnknown,
+                    };
+                }
+
+                return new SpouseCardData(sp, info, kids.Length, kidSummary,
+                    slot?.Index, slotBadge, stateText, badgeKind, globalIdx == selectedSpouseIndex);
+            })
+            .ToArray();
+
+        var selectedSpouse = SelectedSpouse;
+        Person[] sourceChildren = allChildrenMode
+            ? s.Children
+            : selectedSpouse is not null ? ChildrenOf(s, selectedSpouse) : [];
+
+        int childPages = Math.Max(1, (sourceChildren.Length + ChildrenPerPage - 1) / ChildrenPerPage);
+        childPage = Math.Clamp(childPage, 0, childPages - 1);
+
+        ushort? currentYear = null;
+        try { currentYear = World.Date?.Year; } catch { }
+
+        var visibleChildren = sourceChildren
+            .Skip(childPage * ChildrenPerPage)
+            .Take(ChildrenPerPage)
+            .Select(ch =>
+            {
+                var info = infoByAddress[ch.Address];
+                string otherParent = OtherParentName(s, ch);
+                string note;
+                int pal;
+                if (currentYear.HasValue && ch.Appearance > currentYear.Value)
+                {
+                    note = $"미등장 ({ch.Appearance}년 등장 예정)";
+                    pal = 9;
+                }
+                else if (currentYear.HasValue && ch.Death > 0 && ch.Death < currentYear.Value)
+                {
+                    note = $"사망 ({ch.Death}년)";
+                    pal = 9;
+                }
+                else if (!info.HasName)
+                {
+                    note = "이름 미확인 (ID·연도 기준 표시)";
+                    pal = 9;
+                }
+                else
+                {
+                    note = "등장 중";
+                    pal = 11;
+                }
+                return new ChildCardData(ch, info, otherParent, note, pal);
+            })
+            .ToArray();
+
+        string childHeader = allChildrenMode
+            ? $"주인공 전체 자녀 목록  ({s.Children.Length}명)"
+            : selectedSpouse is not null
+                ? $"선택 배우자 자녀: {OfficerName(selectedSpouse.Id)}  ({sourceChildren.Length}명)"
+                : "선택 배우자 자녀";
+
+        int activeSlots = s.Slots?.Count(x => x.SpouseId != 0) ?? 0;
+        var slotCards = new SlotCardData[SlotCount];
+        for (int i = 0; i < SlotCount; i++)
+        {
+            if (s.Slots is not { Length: 3 } slots)
+            {
+                slotCards[i] = new SlotCardData(i, false, 0, "확인 불가", 0, "미확인", "-", "-", "자녀: -", false, false);
+                continue;
+            }
+            var sl = slots[i];
+            var spInfo = OfficerInfoById(sl.SpouseId);
+            string months = sl.Flag == 1 && sl.Months is >= 1 and <= 12 ? $"잔여 {sl.Months}개월" : "잔여 -";
+            string childText = sl.ChildId != 0 ? $"자녀: {OfficerName(sl.ChildId)} (ID {sl.ChildId})" : "자녀: 없음";
+            slotCards[i] = new SlotCardData(
+                Index: i,
+                Available: true,
+                SpouseId: sl.SpouseId,
+                SpouseName: sl.SpouseId != 0 ? OfficerName(sl.SpouseId) : "빈 슬롯",
+                SpouseFace: spInfo?.Face ?? 0,
+                State: sl.State,
+                Chance: sl.Chance,
+                Months: months,
+                ChildText: childText,
+                Swappable: sl.Swappable,
+                IsPendingTarget: pending is { } p && p.Index == i);
+        }
+
+        string swapHint;
+        string swapPreview;
+        if (writesLocked)
+        {
+            swapHint = "이 판은 쓰기가 차단되어 있습니다.";
+            swapPreview = "이전 교체 원복 확인 실패로 안전 잠금됨";
+        }
+        else if (pending is { } req && s.Slots is { Length: 3 })
+        {
+            string beforeName = OfficerName(s.Slots[req.Index].SpouseId);
+            string afterName = OfficerName(req.NewId);
+            swapHint = "교체 실행 전 대상 확인 (기존 혼인 관계 유지 · 새 슬롯 가능성 0%)";
+            swapPreview = $"슬롯 {req.Index + 1}: {beforeName}  →  {afterName}";
+        }
+        else if (selectedSpouse is not null && s.Slots is { Length: 3 })
+        {
+            bool alreadyInSlot = s.Slots.Any(x => x.SpouseId == selectedSpouse.Id);
+            swapHint = alreadyInSlot
+                ? "선택한 배우자는 이미 임신 슬롯에 등록되어 있습니다."
+                : "슬롯 밖 배우자 선택됨 · 교체할 비임신 슬롯(1~3)을 누르십시오.";
+            swapPreview = alreadyInSlot
+                ? $"대상: {OfficerName(selectedSpouse.Id)} (중복 등록 불가)"
+                : $"등록 예정 배우자: {OfficerName(selectedSpouse.Id)}";
+        }
+        else
+        {
+            swapHint = "교체할 슬롯 밖 배우자와 대상 슬롯(1~3)을 선택하십시오.";
+            swapPreview = "선택된 교체 작업 없음";
+        }
+
+        return new ViewState(
+            Hero: heroInfo,
+            TotalSpouses: s.Spouses.Length,
+            TotalChildren: s.Children.Length,
+            ActiveSlots: activeSlots,
+            HasSlots: s.Slots is not null,
+            VisibleSpouses: visibleSpouses,
+            SpousePage: spousePage,
+            SpousePages: spousePages,
+            AllChildrenMode: allChildrenMode,
+            ChildHeader: childHeader,
+            ChildSubCount: $"표시 {sourceChildren.Length}명 · {childPage + 1}/{childPages}쪽",
+            VisibleChildren: visibleChildren,
+            ChildPage: childPage,
+            ChildPages: childPages,
+            Slots: slotCards,
+            SwapPreview: swapPreview,
+            SwapHint: swapHint,
+            StatusText: status,
+            StatusKind: statusKind,
+            HasPendingSwap: pending is not null,
+            HasSelectedSpouse: selectedSpouse is not null,
+            SelectedSpouseName: selectedSpouse is not null ? OfficerName(selectedSpouse.Id) : "");
     }
+
     private void Redraw()
     {
-        if (form == null) return;
-        foreach (var row in Rows()) form.SetRow(row);
+        if (screen is not null)
+            screen.Render(BuildViewState());
     }
+
     private void Click(int action)
     {
+        if (action == BtnClose)
+        {
+            closing = true;
+            form?.Close(false);
+            return;
+        }
+
         try
         {
-            if (action == 21) Refresh();
-            else if (action is 2 or 3)
-            {
-                pending = null;
-                spousePage = Math.Clamp(spousePage + (action == 2 ? -1 : 1), 0, Math.Max(0, (snapshot?.Spouses.Length ?? 0) - 1));
-                childPage = 0;
-            }
-            else if (action == 6)
-            {
-                if (snapshot is { } s && Selected is { } p)
-                    childPage = (childPage + 1) % Math.Max(1, (ChildrenOf(s, p).Length + 1) / 2);
-            }
-            else if (action is >= 10 and <= 12)
-            {
-                pending = null;
-                if (writesLocked) throw new InvalidOperationException("이 판은 쓰기가 차단되어 있습니다.");
-                if (snapshot is not { } s || Selected is not { } p) throw new InvalidOperationException("배우자 또는 슬롯 확인 불가");
-                pending = PrepareSwap(s, action - 10, p);
-                status = $"슬롯 {action - 9}: {Name(s.Slots![action - 10].SpouseId)} -> {Name(p.Id)} / 교체 확인을 누르십시오";
-            }
-            else if (action == 20)
-            {
-                var request = pending;
-                pending = null;
-                if (writesLocked) throw new InvalidOperationException("이 판은 쓰기가 차단되어 있습니다.");
-                if (request is null) throw new InvalidOperationException("교체할 슬롯을 먼저 선택하십시오");
-                new FamilyMemory(World).ApplySwap(request);
+            if (snapshot is not null && World.SessionId != snapshot.Session)
                 Refresh();
-                status = snapshot?.Slots is null ? "교체 기록 검증 완료 / 화면 재조회 실패" : "교체 완료 (기존 혼인 관계 유지, 가능성 0%)";
-                Log(status);
+
+            bool justAttached = TryAttachCanvas();
+            if (justAttached && action == BtnRefresh)
+            {
+                Redraw();
+                return;
             }
+
+            HandleAction(action);
         }
         catch (Exception e)
         {
             pending = null;
-            status = e.Message;
+            SetStatus(e.Message, StatusError);
             if (status.Contains("원복 확인 불가", StringComparison.Ordinal))
             {
                 writesLocked = true;
                 lockedSession = World.SessionId;
                 snapshot = null;
+                infoByAddress.Clear();
+                infoById.Clear();
             }
-            else if (action == 20)
+            else if (action == BtnSwapConfirm)
             {
-                // Never leave an actionable stale snapshot after a failed confirmation.
                 string failure = status;
                 Refresh();
-                status = failure;
+                SetStatus(failure, StatusError);
             }
             Log(status);
         }
+
         Redraw();
     }
+
+    private void HandleAction(int action)
+    {
+        switch (action)
+        {
+            case BtnRefresh:
+                Refresh();
+                return;
+
+            case BtnRoster:
+                OpenNativeRoster();
+                return;
+
+            case BtnSpousePrev:
+                if (spousePage > 0)
+                {
+                    pending = null;
+                    spousePage--;
+                    selectedSpouseIndex = spousePage * SpousesPerPage;
+                    childPage = 0;
+                    SetStatus("이전 배우자 페이지로 이동했습니다.", StatusNeutral);
+                }
+                return;
+
+            case BtnSpouseNext:
+                if (snapshot is { } sNext)
+                {
+                    int pages = Math.Max(1, (sNext.Spouses.Length + SpousesPerPage - 1) / SpousesPerPage);
+                    if (spousePage + 1 < pages)
+                    {
+                        pending = null;
+                        spousePage++;
+                        selectedSpouseIndex = spousePage * SpousesPerPage;
+                        childPage = 0;
+                        SetStatus("다음 배우자 페이지로 이동했습니다.", StatusNeutral);
+                    }
+                }
+                return;
+
+            case >= BtnSpouseBase and < BtnSpouseBase + SpousesPerPage:
+                if (snapshot is { } sPick)
+                {
+                    int idx = spousePage * SpousesPerPage + (action - BtnSpouseBase);
+                    if (idx >= 0 && idx < sPick.Spouses.Length)
+                    {
+                        pending = null;
+                        selectedSpouseIndex = idx;
+                        childPage = 0;
+                        SetStatus($"배우자 '{OfficerName(sPick.Spouses[idx].Id)}' 선택됨", StatusNeutral);
+                    }
+                }
+                return;
+
+            case BtnChildMode:
+                allChildrenMode = !allChildrenMode;
+                childPage = 0;
+                SetStatus(allChildrenMode ? "주인공 전체 자녀 목록으로 전환했습니다." : "선택 배우자 자녀 목록으로 전환했습니다.",
+                    StatusNeutral);
+                return;
+
+            case BtnChildPrev:
+                if (childPage > 0)
+                    childPage--;
+                return;
+
+            case BtnChildNext:
+                if (snapshot is { } sChild)
+                {
+                    Person[] list = allChildrenMode
+                        ? sChild.Children
+                        : SelectedSpouse is { } sel ? ChildrenOf(sChild, sel) : [];
+                    int pages = Math.Max(1, (list.Length + ChildrenPerPage - 1) / ChildrenPerPage);
+                    if (childPage + 1 < pages)
+                        childPage++;
+                }
+                return;
+
+            case >= BtnSlotBase and < BtnSlotBase + SlotCount:
+                SelectSwapSlot(action - BtnSlotBase);
+                return;
+
+            case BtnSwapCancel:
+                pending = null;
+                SetStatus("교체 선택을 취소했습니다.", StatusNeutral);
+                return;
+
+            case BtnSwapConfirm:
+                ConfirmSwap();
+                return;
+        }
+    }
+
+    private void SelectSwapSlot(int slotIndex)
+    {
+        pending = null;
+        if (writesLocked)
+            throw new InvalidOperationException("이 판은 쓰기가 차단되어 있습니다.");
+        if (snapshot is not { } s || SelectedSpouse is not { } sp)
+            throw new InvalidOperationException("배우자 또는 슬롯을 확인할 수 없습니다.");
+
+        pending = PrepareSwap(s, slotIndex, sp);
+        SetStatus($"슬롯 {slotIndex + 1}: {OfficerName(s.Slots![slotIndex].SpouseId)} → {OfficerName(sp.Id)} / 교체 확인을 누르십시오.",
+            StatusNeutral);
+    }
+
+    private void ConfirmSwap()
+    {
+        var request = pending;
+        pending = null;
+        if (writesLocked)
+            throw new InvalidOperationException("이 판은 쓰기가 차단되어 있습니다.");
+        if (request is null)
+            throw new InvalidOperationException("교체할 슬롯을 먼저 선택하십시오.");
+
+        new FamilyMemory(World).ApplySwap(request);
+        Refresh();
+        if (snapshot?.Slots is null)
+            SetStatus("교체 기록 검증 완료 / 화면 재조회 실패", StatusError);
+        else
+            SetStatus("교체 완료 (기존 혼인 관계 유지 · 새 슬롯 가능성 0%)", StatusSuccess);
+        Log(status);
+    }
+
+    private void OpenNativeRoster()
+    {
+        if (rosterScene != null || snapshot is not { } s)
+            return;
+
+        var liveIds = new List<ushort>();
+        var seen = new HashSet<ushort>();
+
+        void TryAdd(ushort id)
+        {
+            if (id == 0 || !seen.Add(id))
+                return;
+            try
+            {
+                if (World.TryGetOfficer(id)?.GetComponent<OfficerComponent>() is { IsBound: true })
+                    liveIds.Add(id);
+            }
+            catch { }
+        }
+
+        TryAdd(s.Hero.Id);
+        foreach (var sp in s.Spouses) TryAdd(sp.Id);
+        foreach (var ch in s.Children) TryAdd(ch.Id);
+
+        if (liveIds.Count == 0)
+        {
+            SetStatus("원작 무장일람에 표시할 등장 무장이 없습니다.", StatusError);
+            return;
+        }
+
+        if (liveIds.Count > 1000)
+            liveIds.RemoveRange(1000, liveIds.Count - 1000);
+
+        screen?.SetOverlayHidden(true);
+        rosterScene = new UiScene();
+        try
+        {
+            var dlg = rosterScene.Create("FamilyRoster");
+            dlg.Closing = (_, _) => CloseRoster();
+            dlg.ShowOfficers(liveIds, s.Hero.Id, "가족 무장 일람 (배우자 및 자녀)");
+        }
+        catch (Exception e)
+        {
+            CloseRoster();
+            SetStatus($"원작 무장일람 열기 실패: {e.Message}", StatusError);
+            Log(status);
+        }
+    }
+
+    private void CloseRoster()
+    {
+        var old = rosterScene;
+        rosterScene = null;
+        old?.Dispose();
+        screen?.SetOverlayHidden(false);
+    }
+
+    private void OnFormResumed()
+    {
+        if (rosterScene != null)
+            CloseRoster();
+        else
+            screen?.SetOverlayHidden(false);
+    }
+
+    private void SetStatus(string message, int kind)
+    {
+        status = message;
+        statusKind = kind;
+    }
+
     private void Log(string message)
     {
-        try { File.AppendAllText(Path.Combine(Context.ModDirectory, "family-info.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}\n"); }
+        try
+        {
+            File.AppendAllText(Path.Combine(Context.ModDirectory, "family-info.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}\n");
+        }
         catch { }
     }
+
+    private void CloseCanvasOnly()
+    {
+        var oldCanvas = canvas;
+        canvas = null;
+        screen = null;
+        if (oldCanvas != null)
+        {
+            try { oldCanvas.Close(); } catch { }
+            lastCanvasClosedTick = Environment.TickCount64;
+        }
+    }
+
     private void Cleanup()
     {
-        var old = scene;
+        var oldRoster = rosterScene;
+        rosterScene = null;
+        oldRoster?.Dispose();
+
+        CloseCanvasOnly();
+
+        var oldScene = scene;
         scene = null;
         form = null;
+        oldScene?.Dispose();
+
         snapshot = null;
         pending = null;
-        old?.Dispose();
+        infoByAddress.Clear();
+        infoById.Clear();
+        closing = false;
     }
+
     protected override void OnUiClosed() => Cleanup();
-    protected override void OnUnload() => Cleanup();
+
+    protected override void OnDisabled()
+    {
+        if (form != null && !closing)
+        {
+            closing = true;
+            try { form.Close(false); } catch { }
+        }
+        Cleanup();
+        portraits.Clear();
+    }
+
+    protected override void OnUnload()
+    {
+        World.SessionEnded -= OnSessionEnded;
+        World.ProtagonistChanged -= OnProtagonistChanged;
+        if (form != null && !closing)
+        {
+            closing = true;
+            try { form.Close(false); } catch { }
+        }
+        Cleanup();
+        portraits.Clear();
+    }
 }

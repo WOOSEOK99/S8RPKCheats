@@ -14,7 +14,7 @@ internal sealed class FamilyMemory(GameWorld world)
     const int PregnancyOffset = 0x5B40, PregnancyStride = 0x28;
     const ulong PointerMask = 0x0000FFFFFFFFFFFFUL;
     internal sealed record Person(ushort Id, ulong Address, ushort Birth, ushort Appearance,
-        ushort Death, ulong Father, ulong Mother);
+        ushort Death, ulong Father, ulong Mother, ushort Face);
     internal sealed record Slot(int Index, ushort SpouseId, ushort ChildId, byte[] Raw)
     {
         public byte Cooldown => Raw[8];
@@ -91,7 +91,8 @@ internal sealed class FamilyMemory(GameWorld world)
             if (id is < 1 or > OfficerCount) continue;
             ulong p = roster + (ulong)o;
             people.Add(p, new Person(id, p, U16(raw, o + 0x34), U16(raw, o + 0x32),
-                U16(raw, o + 0x36), Norm(U64(raw, o + 0x48)), Norm(U64(raw, o + 0x50))));
+                U16(raw, o + 0x36), Norm(U64(raw, o + 0x48)), Norm(U64(raw, o + 0x50)),
+                U16(raw, o + 0x2E)));
         }
         return people;
     }
