@@ -11,14 +11,13 @@ S8FamilyInfo 0.2.0 — C# JIT 모드 소스 (가족정보 전용 화면 + 초상
 SDK DLL은 배포 폴더에 복사하지 않습니다. 모드매니저 SDK 갱신 시 공용 DLL도 갱신하십시오.
 게임 재시작 후 환경설정에서 모드 활성 여부를 확인하고 세이브를 불러옵니다.
 게임 우측 상단 톱니 → 기능 → 가족정보 및 임신 슬롯.
-(초기 진입 직후 우측 상단 「▶ 화면 표시」 또는 「닫기」 외 아무 버튼을 한 번 누르면 1920x1080 초상화·패널 화면이 고정 표시됩니다.)
 
 주요 변경 (v0.2.0):
 - 기존 MenuSurface.Function 진입 방식을 그대로 유지하며, GameCanvas.OpenOverDialog() + DialogComponent(Form) 기반
   1920x1080 가족관리 전용 화면을 제공합니다.
-  ※ S8ModManager API 23에서 DialogComponent.Show()는 다음 프레임에 대화창을 생성하며,
-    OpenOverDialog()는 호출 시점의 포커스 대상(canvas->shrine)을 기록해 포커스가 달라지면 자동 숨김됩니다.
-    따라서 Form이 포커스를 잡은 뒤 첫 클릭 시점에 OpenOverDialog()를 연결하여 화면이 사라지지 않도록 수정했습니다.
+  ※ S8ModManager API 23에서 DialogComponent.Show()는 다음 프레임에 대화창을 생성하므로,
+    World.HoldCityEventsFor() + ScriptEvent.CityHoldElapsed(게임 논리 스레드)로 Form 초기화 및 포커스 확보를 확인한 뒤
+    TryAttachCanvas()와 Redraw()를 자동 실행해 별도 클릭 없이 전용 화면이 표시되도록 처리했습니다.
 - 상단 요약 바: 주인공 초상화·이름·ID·나이·출생년, 전체 배우자 수, 전체 자녀 수, 사용 중 임신 슬롯 수,
   새로고침 / 원작 무장일람 / 닫기 버튼.
 - 배우자 목록 패널: 한 페이지에 최대 4명 동시 표시(초상화·이름·ID·나이·친밀도·자녀 수/이름·슬롯 배지·임신 상태),

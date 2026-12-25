@@ -249,16 +249,11 @@ internal sealed class FamilyScreen
         this.world = world;
     }
 
-    public static List<UiRow> BuildInitialRows(ViewState state, bool overlayPending)
+    public static List<UiRow> BuildInitialRows(ViewState state)
     {
         var rows = new List<UiRow>(Buttons.Length);
         foreach (var b in Buttons)
-        {
-            string label = overlayPending && b.Action == BtnRefresh
-                ? "▶ 화면 표시"
-                : ResolveButtonLabel(b.Action, state);
-            rows.Add(new UiRow(b.Action, label, "", Height: 34, Enabled: true));
-        }
+            rows.Add(new UiRow(b.Action, ResolveButtonLabel(b.Action, state), "", Height: 34, Enabled: true));
         return rows;
     }
 

@@ -7,6 +7,9 @@ namespace S8FamilyInfo;
 public sealed class FamilyMod : ScriptMod
 {
     private const long CanvasDrainCooldownMs = 650;
+    private const int InitialAttachDelayMs = 60;
+    private const int RetryAttachDelayMs = 80;
+    private const int MaxAutoAttachRetries = 8;
 
     private UiScene? scene;
     private DialogComponent? form;
@@ -32,6 +35,8 @@ public sealed class FamilyMod : ScriptMod
     private ulong lockedSession;
     private long lastCanvasClosedTick;
     private bool closing;
+    private bool awaitingAutoAttach;
+    private int autoAttachRetries;
 
     protected override void OnLoad()
     {
@@ -70,6 +75,8 @@ public sealed class FamilyMod : ScriptMod
         allChildrenMode = false;
         pending = null;
         closing = false;
+        awaitingAutoAttach = false;
+        autoAttachRetries = 0;
 
         Refresh();
 
@@ -81,21 +88,35 @@ public sealed class FamilyMod : ScriptMod
             form.Closing = (_, _) => Cleanup();
             form.Resumed = OnFormResumed;
 
+            // Schedule game-thread callback BEFORE form.Show() so city_hold sits under
+            // the queued Form state (CDataSelectState) and still ticks while Form is on top.
+            // When CityHoldElapsed fires (~60ms later), the Form holds focus and OpenOverDialog()
+            // captures canvas->shrine == dialog instead of FunctionMenu (0x2701888).
+            long drainRemaining = lastCanvasClosedTick == 0
+                ? 0
+                : Math.Max(0, CanvasDrainCooldownMs - (Environment.TickCount64 - lastCanvasClosedTick));
+            int delayMs = (int)Math.Clamp(Math.Max(InitialAttachDelayMs, drainRemaining + 40),
+                InitialAttachDelayMs, 800);
+            try
+            {
+                World.HoldCityEventsFor(delayMs);
+                awaitingAutoAttach = true;
+            }
+            catch (Exception e)
+            {
+                awaitingAutoAttach = false;
+                Log($"자동 화면 표시 예약 실패: {e.Message}");
+            }
+
             var initialState = BuildViewState();
             form.Show(DialogKind.Form,
-                "가족정보 및 임신 슬롯 — [▶ 화면 표시] 또는 아무 버튼을 누르면 초상화 화면이 고정됩니다",
-                BuildInitialRows(initialState, overlayPending: true),
+                "가족정보 및 임신 슬롯",
+                BuildInitialRows(initialState),
                 confirmCloses: true,
                 caption: "배우자를 선택하고 슬롯을 고른 뒤 교체 확인을 누르십시오.");
 
             form.HideFormDecoration();
             ApplyButtonBounds(form);
-
-            // IMPORTANT: Do NOT call GameCanvas.OpenOverDialog() here!
-            // DialogComponent.Show() enqueues dialog creation asynchronously (native_ui.cpp:954, 1682).
-            // Calling OpenOverDialog() inside Open() captures FunctionMenu (0x2701888) as canvas->shrine,
-            // so native_canvas.inl:804 hides the canvas on Frame 2 when the Form takes focus.
-            // OpenOverDialog() is attached inside Click() once the Form dialog actually holds focus.
         }
         catch (Exception e)
         {
@@ -105,14 +126,94 @@ public sealed class FamilyMod : ScriptMod
         }
     }
 
-    private bool TryAttachCanvas()
+    protected override void OnEvent(ScriptEvent kind, int owner, int value)
+    {
+        if (kind != ScriptEvent.CityHoldElapsed || !awaitingAutoAttach ||
+            form == null || canvas != null || closing || rosterScene != null)
+            return;
+
+        if (snapshot is not null && World.SessionId != snapshot.Session)
+            Refresh();
+
+        // Confirm native dialog initialization completed (SetRow returns -8 while frame.dialog is null).
+        bool dialogReady;
+        try
+        {
+            form.SetRow(new UiRow(BtnRefresh, "새로고침", "", Height: 34, Enabled: true));
+            dialogReady = true;
+        }
+        catch (EngineCallException)
+        {
+            dialogReady = false;
+        }
+
+        if (!dialogReady)
+        {
+            ScheduleRetryAttach(RetryAttachDelayMs);
+            return;
+        }
+
+        if (lastCanvasClosedTick != 0 && Environment.TickCount64 - lastCanvasClosedTick < CanvasDrainCooldownMs)
+        {
+            int rem = (int)Math.Clamp(
+                CanvasDrainCooldownMs - (Environment.TickCount64 - lastCanvasClosedTick) + 30,
+                RetryAttachDelayMs, 750);
+            ScheduleRetryAttach(rem);
+            return;
+        }
+
+        if (TryAttachCanvas(quietOnFailure: true))
+        {
+            awaitingAutoAttach = false;
+            autoAttachRetries = 0;
+            Redraw();
+        }
+        else
+        {
+            ScheduleRetryAttach(RetryAttachDelayMs);
+        }
+    }
+
+    private void ScheduleRetryAttach(int delayMs)
+    {
+        if (autoAttachRetries >= MaxAutoAttachRetries)
+        {
+            awaitingAutoAttach = false;
+            Log("전용 화면 자동 표시 재시도 한도 초과");
+            return;
+        }
+
+        autoAttachRetries++;
+        try
+        {
+            World.HoldCityEventsFor(delayMs);
+        }
+        catch (Exception e)
+        {
+            awaitingAutoAttach = false;
+            Log($"자동 화면 표시 재예약 실패: {e.Message}");
+        }
+    }
+
+    private void ReleaseAutoAttachHold()
+    {
+        if (!awaitingAutoAttach)
+            return;
+
+        awaitingAutoAttach = false;
+        autoAttachRetries = 0;
+        try { World.HoldCityEvents(false); } catch { }
+    }
+
+    private bool TryAttachCanvas(bool quietOnFailure = false)
     {
         if (canvas != null && screen != null)
             return false;
 
         if (lastCanvasClosedTick != 0 && Environment.TickCount64 - lastCanvasClosedTick < CanvasDrainCooldownMs)
         {
-            SetStatus("이전 화면 정리 중입니다. 잠시 후 다시 눌러주십시오.", StatusNeutral);
+            if (!quietOnFailure)
+                SetStatus("이전 화면 정리 중입니다. 잠시 후 다시 눌러주십시오.", StatusNeutral);
             return false;
         }
 
@@ -130,7 +231,8 @@ public sealed class FamilyMod : ScriptMod
 
         if (!opened)
         {
-            SetStatus("전용 화면을 열 수 없습니다. 잠시 후 다시 눌러주십시오.", StatusError);
+            if (!quietOnFailure)
+                SetStatus("전용 화면을 열 수 없습니다. 잠시 후 다시 눌러주십시오.", StatusError);
             return false;
         }
 
@@ -521,6 +623,8 @@ public sealed class FamilyMod : ScriptMod
                 Refresh();
 
             bool justAttached = TryAttachCanvas();
+            if (justAttached)
+                ReleaseAutoAttachHold();
             if (justAttached && action == BtnRefresh)
             {
                 Redraw();
@@ -770,6 +874,8 @@ public sealed class FamilyMod : ScriptMod
 
     private void Cleanup()
     {
+        ReleaseAutoAttachHold();
+
         var oldRoster = rosterScene;
         rosterScene = null;
         oldRoster?.Dispose();
