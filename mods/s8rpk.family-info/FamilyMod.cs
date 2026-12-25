@@ -532,7 +532,9 @@ public sealed class FamilyMod : ScriptMod
             var sl = slots[i];
             var spInfo = OfficerInfoById(sl.SpouseId);
             string months = sl.Flag == 1 && sl.Months is >= 1 and <= 12 ? $"잔여 {sl.Months}개월" : "잔여 -";
-            string childText = sl.ChildId != 0 ? $"자녀: {OfficerName(sl.ChildId)} (ID {sl.ChildId})" : "자녀: 없음";
+            // string childText = sl.ChildId != 0 ? $"자녀: {OfficerName(sl.ChildId)} (ID {sl.ChildId})" : "자녀: 없음";
+            string childText = sl.ChildId != 0 ? $"자녀: {OfficerName(sl.ChildId)}" : "자녀: 없음";
+
             slotCards[i] = new SlotCardData(
                 Index: i,
                 Available: true,

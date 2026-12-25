@@ -120,8 +120,8 @@ internal sealed class FamilyScreen
 
     public static readonly ButtonSpec[] Buttons =
     [
-        new(BtnRefresh, new(1276, 72, 176, 52), "새로고침"),
-        new(BtnRoster, new(1470, 72, 196, 52), "원작 무장일람"),
+        new(BtnRefresh, new(1470, 72, 176, 52), "새로고침"),
+        //new(BtnRoster, new(1470, 72, 196, 52), "원작 무장일람"),
         new(BtnClose, new(1684, 72, 168, 52), "닫기"),
 
         new(BtnSpousePrev, new(64, 974, 176, 50), "◀ 이전 배우자"),
@@ -522,7 +522,8 @@ internal sealed class FamilyScreen
 
             string marker = data.Selected ? "▶ " : "";
             canvas.SetVisible(w.Name, true);
-            canvas.SetText(w.Name, Trim($"{marker}{data.Info.Name}  (ID {data.Info.Id})", 28));
+            // canvas.SetText(w.Name, Trim($"{marker}{data.Info.Name}  (ID {data.Info.Id})", 28));
+            canvas.SetText(w.Name, Trim($"{marker}{data.Info.Name}", 28));
             canvas.SetVisible(w.Meta, true);
             canvas.SetText(w.Meta, $"{data.Info.Age}  ·  친밀도 {data.Info.Intimacy}  ·  {data.Info.Birth}년생");
             canvas.SetVisible(w.Children, true);
@@ -577,7 +578,7 @@ internal sealed class FamilyScreen
             canvas.SetVisible(w.AppearDeath, true);
             canvas.SetText(w.AppearDeath, $"등장 {c.Person.Appearance}년  ·  사망 {c.Person.Death}년");
             canvas.SetVisible(w.Parent, true);
-            canvas.SetText(w.Parent, Trim($"타측 부모: {c.OtherParentName}", 18));
+            canvas.SetText(w.Parent, Trim($"부모: {c.OtherParentName}", 18));
 
             bool isWarn = c.StatusPalette == PalWarn;
             canvas.SetVisible(w.NoteNeutral, !isWarn);
