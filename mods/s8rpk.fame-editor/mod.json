@@ -1,0 +1,10 @@
+{
+  "id": "s8rpk.fame-editor",
+  "name": "무장 명성 편집",
+  "version": "0.1.0",
+  "apiVersion": 23,
+  "gameBuild": "69A67ED1",
+  "runtime": "jit",
+  "entry": "S8FameEditor.dll",
+  "type": "S8FameEditor.FameEditorMod"
+}
