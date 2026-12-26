@@ -1,7 +1,7 @@
 {
   "id": "s8rpk.fame-editor",
-  "name": "무장 명성 편집",
-  "version": "0.1.0",
+  "name": "무장정보 편집",
+  "version": "0.2.0",
   "apiVersion": 23,
   "gameBuild": "69A67ED1",
   "runtime": "jit",
