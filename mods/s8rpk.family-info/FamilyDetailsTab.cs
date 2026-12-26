@@ -16,20 +16,22 @@ internal sealed class FamilyDetailsTab
 
     private const int WideBadgeStart = 1;
     private const int WideBadgesPerPage = 3;
+    private const int SummaryBadge = 10;
     private const int EffectBadgeStart = 4;
     private const int EffectBadgesPerPage = 6;
 
     private const int BadgeTexW = 256;
     private const int BadgeTexH = 64;
     private const int TextCanvasX = 64;
-    private const int TextCanvasW = BadgeTexW - TextCanvasX - 4; // 188
 
     private const uint FrameNormal = 0x8A7248;
     private const uint FrameSelected = 0xE2B952;
     private const uint FrameInnerDark = 0x3A2E20;
+    private const uint NameText = 0x2B2118;
     private const uint SubTextSepia = 0x5B4A38;
     private const uint SubTextReady = 0x1F6B45;
     private const uint SubTextBlocked = 0x8B3A2E;
+    private const string SwapNotice = "교체 안내\n혼인과 자녀 정보 유지\n임신 가능성 0%로 초기화";
 
     private enum ViewMode
     {
@@ -40,7 +42,7 @@ internal sealed class FamilyDetailsTab
 
     private readonly record struct BadgeCacheKey(
         byte Kind,
-        ushort FaceId,
+        ushort? FaceId,
         bool Selected,
         string Line1,
         string Line2,
@@ -73,7 +75,6 @@ internal sealed class FamilyDetailsTab
 
     private string feedback = "";
     private bool feedbackIsError;
-    private bool justRefreshed;
 
     private readonly Dictionary<BadgeCacheKey, byte[]> badgeCache = [];
     private byte[]? arrowBadgeCache;
@@ -123,7 +124,6 @@ internal sealed class FamilyDetailsTab
         selectedCandidateSpouseId = 0;
         pendingSwap = null;
         ClearFeedback();
-        justRefreshed = false;
     }
 
     private void ClearFeedback()
@@ -134,7 +134,7 @@ internal sealed class FamilyDetailsTab
 
     private void SetFeedback(string message, bool isError)
     {
-        feedback = Sanitize(message);
+        feedback = isError ? DisplayError(message) : Sanitize(message);
         feedbackIsError = isError;
     }
 
@@ -157,7 +157,7 @@ internal sealed class FamilyDetailsTab
         if (session == 0)
         {
             ResetViewState();
-            SafeShow("가족 현황\n세이브를 불러오십시오", "배우자\n-", "부모와 형제\n-", "자녀\n-", "");
+            SafeShow("가족 현황\n세이브를 불러오십시오", "", "", "", "");
             return;
         }
 
@@ -181,7 +181,7 @@ internal sealed class FamilyDetailsTab
         }
         catch (Exception e)
         {
-            string partialSpouse = "확인 불가";
+            string partialSpouse = "미확인";
             try
             {
                 int count = world.Officer(officerId).RelationCount(OfficerRelation.Spouse);
@@ -190,10 +190,10 @@ internal sealed class FamilyDetailsTab
             catch { }
 
             string fifth = feedback.Length > 0
-                ? $"안내\n{Trim(feedback, 34)}"
-                : $"오류\n{Trim(e.Message, 32)}";
+                ? $"안내\n{Trim(feedback, 24)}"
+                : $"오류\n{Trim(DisplayError(e.Message), 24)}";
             SafeShow(
-                $"가족 현황\n배우자 {partialSpouse}   자녀 확인 불가\n부모 확인 불가   형제 확인 불가",
+                $"가족 현황\n배우자 {partialSpouse}   자녀 미확인\n부모 미확인   형제 미확인",
                 "자녀\n확인 불가",
                 "",
                 "배우자\n목록을 불러올 수 없습니다",
@@ -310,7 +310,6 @@ internal sealed class FamilyDetailsTab
                 badgeCache.Clear();
                 arrowBadgeCache = null;
                 pendingSwap = null;
-                justRefreshed = true;
                 ClearFeedback();
                 break;
         }
@@ -462,12 +461,11 @@ internal sealed class FamilyDetailsTab
     }
 
     // =========================================================================
-    // Screen 1: Overview (single page — summary, parents/siblings, spouses, children, slots)
+    // 기본 화면
     // =========================================================================
 
     private void RenderOverview(OfficerFamily family, Dictionary<ushort, string> nameCache, ushort? currentYear)
     {
-        // Sec 0: 가족 현황 (2 clean lines — 배우자/자녀/부모/형제 통합, 부모·형제 별도 칸 제거)
         string spouseCountText;
         int? fallbackSpouseCount = null;
         if (family.SpousesVerified)
@@ -480,38 +478,36 @@ internal sealed class FamilyDetailsTab
             catch { }
             spouseCountText = fallbackSpouseCount switch
             {
-                null => "확인 불가",
+                null => "미확인",
                 0 => "없음",
                 _ => $"{fallbackSpouseCount.Value}명",
             };
         }
 
         string childCountText = family.Children.Length == 0 ? "없음" : $"{family.Children.Length}명";
+        int parentCount = (family.Father is null ? 0 : 1) + (family.Mother is null ? 0 : 1);
+        string parentCountText = parentCount == 0 ? "없음" : $"{parentCount}명";
+        string siblingCountText = family.Siblings.Length == 0 ? "없음" : $"{family.Siblings.Length}명";
 
-        string? fatherName = family.Father is { } f ? ResolveNameOrEmpty(f.Id, nameCache) : null;
-        string? motherName = family.Mother is { } m ? ResolveNameOrEmpty(m.Id, nameCache) : null;
-        if (string.IsNullOrEmpty(fatherName)) fatherName = null;
-        if (string.IsNullOrEmpty(motherName)) motherName = null;
-
-        string parentSummary = (fatherName, motherName) switch
+        // 10번 배지는 첫 번째 칸 안에 있다. 항목명과 인원수를 네 열에 맞춰 그린다.
+        byte[]? summary = GetOrBuildSummaryBadge(
+            [spouseCountText, childCountText, parentCountText, siblingCountText]);
+        string firstSection = $"가족 현황\n배우자 {spouseCountText}   자녀 {childCountText}" +
+            $"\n부모 {parentCountText}   형제 {siblingCountText}";
+        if (summary is not null)
         {
-            ({ } fn, { } mn) => family.Siblings.Length == 0
-                ? $"{Trim(fn, 2)},{Trim(mn, 2)}"
-                : "2명",
-            ({ } fn, null) => Trim(fn, 3),
-            (null, { } mn) => Trim(mn, 3),
-            _ => "없음",
-        };
-
-        string siblingSummary = family.Siblings.Length switch
-        {
-            0 => "없음",
-            1 => Trim(ResolveDisplayName(family.Siblings[0].Id, nameCache, "1명"), 3),
-            _ => $"{family.Siblings.Length}명",
-        };
-
-        string firstSection =
-            $"가족 현황\n배우자 {spouseCountText}  자녀 {childCountText}\n부모 {parentSummary}  형제 {siblingSummary}";
+            string[] parents = new[] { family.Father, family.Mother }
+                .OfType<Person>()
+                .Select(p => ResolveDisplayName(p.Id, nameCache, "이름 미상"))
+                .ToArray();
+            string parentNames = parents.Length == 0 ? "없음" : string.Join(", ", parents);
+            string siblings = family.Siblings.Length == 1
+                ? ResolveDisplayName(family.Siblings[0].Id, nameCache, "이름 미상")
+                : siblingCountText;
+            // 첫 줄은 배지 중앙에 자동으로 그려지므로 비워 둔다.
+            if (SafeShowBadge(SummaryBadge, $"\n부모   {parentNames}\n형제   {siblings}", summary))
+                firstSection = "가족 현황";
+        }
 
         // Sec 1: 자녀 (6 portraits/page via small Badges 4..9)
         string secondSection;
@@ -525,15 +521,10 @@ internal sealed class FamilyDetailsTab
         {
             childPages = (family.Children.Length + EffectBadgesPerPage - 1) / EffectBadgesPerPage;
             childPage = Math.Clamp(childPage, 0, childPages - 1);
-            secondSection = childPages > 1
-                ? $"자녀 ({family.Children.Length}명)  {childPage + 1}/{childPages}\n"
-                : $"자녀 ({family.Children.Length}명)\n";
+            secondSection = $"자녀 ({family.Children.Length}명)    {childPage + 1}/{childPages}";
             drawChildBadges = true;
         }
         lastChildPages = childPages;
-
-        // Sec 2: 부모와 형제 전용 칸 제거 (가족 현황으로 통합)
-        const string thirdSection = "";
 
         // Sec 3: 배우자 (3 portraits/page via large Badges 1..3)
         string fourthSection;
@@ -553,58 +544,15 @@ internal sealed class FamilyDetailsTab
         {
             spousePages = (family.Spouses.Length + WideBadgesPerPage - 1) / WideBadgesPerPage;
             spousePage = Math.Clamp(spousePage, 0, spousePages - 1);
-            fourthSection = spousePages > 1
-                ? $"배우자 ({family.Spouses.Length}명)  {spousePage + 1}/{spousePages}\n"
-                : $"배우자 ({family.Spouses.Length}명)\n";
+            fourthSection = $"배우자 ({family.Spouses.Length}명)    {spousePage + 1}/{spousePages}";
             drawSpouseBadges = true;
         }
         lastSpousePages = spousePages;
 
-        // Sec 4: 임신 슬롯 (Protagonist only; hidden for non-protagonists unless feedback is active)
-        bool refreshed = justRefreshed;
-        justRefreshed = false;
-        string fifthSection;
-        if (feedback.Length > 0)
-        {
-            fifthSection = $"{(feedbackIsError ? "오류" : "안내")}\n{Trim(feedback, 34)}";
-        }
-        else if (family.IsProtagonist)
-        {
-            string heading = refreshed ? "임신 슬롯 (갱신됨)" : "임신 슬롯";
-            if (family.Slots is { Length: 3 } slots)
-            {
-                var cols = new string[3];
-                for (int i = 0; i < 3; i++)
-                {
-                    var sl = slots[i];
-                    if (sl.SpouseId == 0)
-                    {
-                        cols[i] = $"{i + 1} 비어 있음";
-                        continue;
-                    }
-                    string spName = Trim(ResolveDisplayName(sl.SpouseId, nameCache, "이름 미상"), 3);
-                    string state = sl.State switch
-                    {
-                        "임신 중" => $"임신{sl.Months}월",
-                        "출산 완료" => "출산",
-                        "비임신" => sl.Chance,
-                        _ => "미확인",
-                    };
-                    cols[i] = $"{i + 1} {spName} {state}";
-                }
-                fifthSection = $"{heading}\n{string.Join("   ", cols)}";
-            }
-            else
-            {
-                fifthSection = $"{heading}\n불러올 수 없습니다";
-            }
-        }
-        else
-        {
-            fifthSection = "";
-        }
-
-        SafeShow(firstSection, secondSection, thirdSection, fourthSection, fifthSection);
+        string fifthSection = feedback.Length > 0
+            ? $"{(feedbackIsError ? "오류" : "안내")}\n{Trim(feedback, 24)}"
+            : "";
+        SafeShow(firstSection, secondSection, "", fourthSection, fifthSection);
 
         // Render child portrait badges (4..9)
         if (drawChildBadges)
@@ -616,10 +564,9 @@ internal sealed class FamilyDetailsTab
                 var ch = family.Children[idx];
                 string rawName = ResolveNameOrEmpty(ch.Id, nameCache);
                 bool hasName = rawName.Length > 0;
-                string label = hasName ? Trim(rawName, 4) : "미등장";
+                string label = hasName ? rawName : "미등장";
                 string tooltip = BuildChildTooltip(family, ch, hasName, currentYear, nameCache);
-                byte[] badge = GetOrBuildEffectPortraitBadge(ResolveFaceId(ch), selected: false);
-                SafeShowBadge(EffectBadgeStart + (idx - start), $"{label}\n{tooltip}", badge);
+                ShowSmallPortrait(idx - start, ch, label, tooltip, selected: false);
             }
         }
 
@@ -633,24 +580,23 @@ internal sealed class FamilyDetailsTab
                 var sp = family.Spouses[idx];
                 var slot = family.Slots?.FirstOrDefault(x => x.SpouseId == sp.Id);
                 string spName = ResolveDisplayName(sp.Id, nameCache, "이름 미상");
-                string slotTag = family.IsProtagonist && slot is not null ? $"슬롯 {slot.Index + 1}" : "";
-                string tooltipHeader = slotTag.Length > 0 ? $"{spName} ({slotTag})" : spName;
                 string tooltip = BuildSpouseTooltip(family, sp, slot, nameCache, currentYear);
-                byte[] badge = GetOrBuildWidePortraitBadge(
-                    ResolveFaceId(sp), selected: false, Trim(spName, 5), slotTag, SubTextSepia);
-                SafeShowBadge(WideBadgeStart + (idx - start), $"{tooltipHeader}\n{tooltip}", badge);
+                byte[]? badge = GetOrBuildWidePortraitBadge(ResolveFaceId(sp), selected: false, spName, "");
+                SafeShowBadge(WideBadgeStart + (idx - start), $"{spName}\n{tooltip}", badge);
             }
         }
 
-        // 4 buttons (consistent default width 180)
-        SafeShowButton(0, spousePages > 1 ? $"배우자 {spousePage + 1}/{spousePages}" : "배우자 넘기기", spousePages > 1);
-        SafeShowButton(1, childPages > 1 ? $"자녀 {childPage + 1}/{childPages}" : "자녀 넘기기", childPages > 1);
-        SafeShowButton(2, "임신 슬롯 관리", family.IsProtagonist);
-        SafeShowButton(3, "새로고침", true);
+        bool retry = !family.SpousesVerified || (family.IsProtagonist && family.Slots is null);
+        int offset = retry ? 0 : 100;
+        SafeShowButton(0, "배우자 넘기기", spousePages > 1, offset);
+        SafeShowButton(1, "자녀 넘기기", childPages > 1, offset);
+        SafeShowButton(2, "임신 슬롯 관리", family.IsProtagonist, offset);
+        if (retry)
+            SafeShowButton(3, "새로고침", true);
     }
 
     // =========================================================================
-    // Screen 2: SlotManage (protagonist only — zero duplicated text/badges)
+    // 임신 슬롯 관리
     // =========================================================================
 
     private void RenderSlotManage(OfficerFamily family, Dictionary<ushort, string> nameCache, ushort? currentYear)
@@ -673,33 +619,27 @@ internal sealed class FamilyDetailsTab
         }
         catch (Exception e)
         {
-            captureErr = Sanitize(e.Message);
+            captureErr = DisplayError(e.Message);
         }
 
         if (snap is null)
         {
             SafeShow(
-                "교체 대상\n확인 불가",
-                "등록할 배우자\n-",
+                "임신 슬롯 관리\n정보를 불러올 수 없습니다",
                 "",
-                "현재 임신 슬롯\n불러올 수 없습니다",
-                $"오류\n{Trim(captureErr, 32)}");
+                "",
+                "현재 임신 슬롯\n확인 불가",
+                $"오류\n{Trim(captureErr, 24)}");
             SafeShowButton(0, "슬롯 선택", false);
             SafeShowButton(1, "배우자 선택", false);
             SafeShowButton(2, "교체 확인", false);
-            SafeShowButton(3, "돌아가기", true);
+            SafeShowButton(3, "가족정보로 복귀", true);
             return;
         }
 
         var slots = snap.Slots!;
         var offSlot = GetOffSlotSpouses(snap);
 
-        if (!slotSelectionInitialized)
-        {
-            int firstSwappable = Array.FindIndex(slots, sl => sl.Swappable);
-            selectedSlotIndex = firstSwappable >= 0 ? firstSwappable : 0;
-            slotSelectionInitialized = true;
-        }
         selectedSlotIndex = Math.Clamp(selectedSlotIndex, 0, 2);
 
         int candIdx = offSlot.Length == 0
@@ -713,63 +653,55 @@ internal sealed class FamilyDetailsTab
         Person? candidate = candIdx >= 0 ? offSlot[candIdx] : null;
 
         bool locked = isWritesLocked();
-        bool canSwap = TryValidateSwap(snap, selectedSlotIndex, candidate, out string blockReason);
+        var available = new bool[slots.Length];
+        var reasons = new string[slots.Length];
+        for (int i = 0; i < slots.Length; i++)
+            available[i] = TryValidateSwap(snap, i, candidate, out reasons[i]);
 
-        var targetSlot = slots[selectedSlotIndex];
-        string targetSpouseName = targetSlot.SpouseId != 0
-            ? ResolveDisplayName(targetSlot.SpouseId, nameCache, "이름 미상")
-            : "비어 있음";
-        string candName = candidate is not null
-            ? ResolveDisplayName(candidate.Id, nameCache, "이름 미상")
-            : "";
-
-        // Sec 0: 교체 대상 (2 clean lines — 교체 전후 대상자 명확 표시, 중복 제거)
-        string firstSection = candidate is not null
-            ? $"교체 대상\n슬롯 {selectedSlotIndex + 1}   {(canSwap ? "교체 가능" : "교체 불가")}\n{Trim(targetSpouseName, 4)}  →  {Trim(candName, 4)}"
-            : $"교체 대상\n슬롯 {selectedSlotIndex + 1}   {(canSwap ? "교체 가능" : "교체 불가")}\n등록할 배우자 없음";
-
-        // Sec 1: 등록할 배우자 (6/page portraits via small Badges 4..9)
-        string secondSection;
-        int candPage = 0;
-        int candPages = 1;
-        if (offSlot.Length == 0)
+        if (!slotSelectionInitialized)
         {
-            secondSection = "등록할 배우자\n없음";
+            int firstAvailable = Array.IndexOf(available, true);
+            selectedSlotIndex = firstAvailable >= 0 ? firstAvailable : 0;
+            slotSelectionInitialized = true;
         }
-        else
+
+        string firstSection = locked
+            ? "쓰기 차단\n원복을 확인할 수 없습니다\n저장하지 마십시오"
+            : SwapNotice;
+
+        string secondSection = "슬롯 밖 배우자\n없음";
+        int candPage = 0;
+        if (candidate is not null)
         {
             candPage = candIdx / EffectBadgesPerPage;
-            candPages = (offSlot.Length + EffectBadgesPerPage - 1) / EffectBadgesPerPage;
-            secondSection = candPages > 1
-                ? $"등록할 배우자 ({offSlot.Length}명)  {candPage + 1}/{candPages}\n"
-                : $"등록할 배우자 ({offSlot.Length}명)\n";
+            int candPages = (offSlot.Length + EffectBadgesPerPage - 1) / EffectBadgesPerPage;
+            secondSection = $"슬롯 밖 배우자 ({offSlot.Length}명)";
+            if (candPages > 1)
+                secondSection += $"    {candPage + 1}/{candPages}";
         }
 
-        // Sec 2: 중복 텍스트 칸 숨김 (후보 세부 정보는 Sec 1 배지 툴팁에 표시)
-        const string thirdSection = "";
-
-        // Sec 4: 안내 / 오류 / 완료 (1 clean line)
-        string fifthSection;
+        var targetSlot = slots[selectedSlotIndex];
+        string thirdSection = "";
         if (feedback.Length > 0)
         {
-            fifthSection = $"{(feedbackIsError ? "오류" : "완료")}\n{Trim(feedback, 34)}";
+            thirdSection = FormatNotice(feedbackIsError ? "오류" : "안내", feedback);
         }
-        else if (locked)
+        else if (!locked && candidate is not null && !available[selectedSlotIndex])
         {
-            fifthSection = "쓰기 차단\n이전 원복 확인 실패로 쓰기가 차단되었습니다";
-        }
-        else if (!canSwap)
-        {
-            fifthSection = $"안내\n{Trim(blockReason, 34)}";
-        }
-        else
-        {
-            fifthSection = "안내\n기존 혼인 관계 유지   새 가능성 0% 초기화";
+            string message = available.Contains(true) ? "다른 슬롯을 선택하십시오" : reasons[selectedSlotIndex];
+            thirdSection = FormatNotice("교체 불가", message);
         }
 
-        SafeShow(firstSection, secondSection, thirdSection, "현재 임신 슬롯\n", fifthSection);
+        string targetName = targetSlot.SpouseId == 0
+            ? "비어 있음"
+            : ResolveDisplayName(targetSlot.SpouseId, nameCache, "이름 미상");
+        string preview = candidate is null
+            ? "등록할 배우자가 없습니다"
+            : $"{Trim(targetName, 10)}  →  {Trim(ResolveDisplayName(candidate.Id, nameCache, "이름 미상"), 10)}";
+        string fifthSection = $"교체 대상    슬롯 {selectedSlotIndex + 1}\n{preview}";
+        SafeShow(firstSection, secondSection, thirdSection, "현재 임신 슬롯", fifthSection);
 
-        // Off-slot spouse portrait badges (4..9)
+        // 슬롯 밖 배우자 (4~9)
         if (offSlot.Length > 0)
         {
             int start = candPage * EffectBadgesPerPage;
@@ -778,14 +710,13 @@ internal sealed class FamilyDetailsTab
             {
                 var sp = offSlot[idx];
                 bool isSel = idx == candIdx;
-                string label = Trim(ResolveDisplayName(sp.Id, nameCache, "이름 미상"), 4);
+                string name = ResolveDisplayName(sp.Id, nameCache, "이름 미상");
                 string tooltip = BuildOffSlotTooltip(snap, sp, nameCache, currentYear);
-                byte[] badge = GetOrBuildEffectPortraitBadge(ResolveFaceId(sp), isSel);
-                SafeShowBadge(EffectBadgeStart + (idx - start), $"{label}\n{tooltip}", badge);
+                ShowSmallPortrait(idx - start, sp, name, tooltip, isSel);
             }
         }
 
-        // 3 pregnancy slot large portrait+state badges (1..3)
+        // 현재 임신 슬롯 (1~3)
         for (int i = 0; i < 3; i++)
         {
             var sl = slots[i];
@@ -793,37 +724,38 @@ internal sealed class FamilyDetailsTab
             string spName = sl.SpouseId != 0
                 ? ResolveDisplayName(sl.SpouseId, nameCache, "이름 미상")
                 : "비어 있음";
-            ushort face = 0;
+            ushort? face = null;
             if (sl.SpouseId != 0)
             {
                 var p = snap.Spouses.FirstOrDefault(x => x.Id == sl.SpouseId);
                 face = p is not null ? ResolveFaceId(p) : ResolveFaceIdById(sl.SpouseId);
             }
 
-            string line1 = sl.SpouseId != 0 ? $"{i + 1} {Trim(spName, 4)}" : $"{i + 1} 비어 있음";
-            (string line2, uint line2Rgb) = sl.SpouseId == 0
-                ? ("교체 가능", SubTextReady)
-                : sl.State switch
-                {
-                    "비임신" => ($"비임신 {sl.Chance} 가능", SubTextReady),
-                    "임신 중" => ($"임신 {sl.Months}개월 불가", SubTextBlocked),
-                    "출산 완료" => ("출산 완료 불가", SubTextBlocked),
-                    _ => ("미확인 불가", SubTextBlocked),
-                };
-
-            string tooltip = BuildSlotTooltip(sl, spName, isSelected, nameCache);
-            byte[] badge = GetOrBuildWidePortraitBadge(face, isSelected, line1, line2, line2Rgb);
-            SafeShowBadge(WideBadgeStart + i, $"{i + 1}번 슬롯{(isSelected ? " (선택)" : "")}  {spName}\n{tooltip}", badge);
+            string line1 = $"슬롯 {i + 1}  {spName}";
+            string state = sl.SpouseId == 0 ? "" : sl.State switch
+            {
+                "비임신" => $"비임신 {sl.Chance}  ",
+                "임신 중" => $"임신 {sl.Months}개월  ",
+                _ => $"{sl.State}  ",
+            };
+            bool canSwap = available[i];
+            string line2 = state + (canSwap ? "교체 가능" : "교체 불가");
+            string tooltip = BuildSlotTooltip(sl, canSwap, nameCache);
+            byte[]? badge = GetOrBuildWidePortraitBadge(face, isSelected, line1, line2,
+                canSwap ? SubTextReady : SubTextBlocked);
+            // 매니저는 툴팁 문구가 같으면 이전 배지 이미지를 재사용한다.
+            string heading = $"슬롯 {i + 1}  {spName}{(isSelected ? " (선택)" : "")}";
+            SafeShowBadge(WideBadgeStart + i, $"{heading}\n{tooltip}", badge);
         }
 
         SafeShowButton(0, "슬롯 선택", !locked);
         SafeShowButton(1, "배우자 선택", !locked && offSlot.Length > 1);
-        SafeShowButton(2, "교체 확인", canSwap);
-        SafeShowButton(3, "돌아가기", true);
+        SafeShowButton(2, "교체 확인", available[selectedSlotIndex]);
+        SafeShowButton(3, "가족정보로 복귀", true);
     }
 
     // =========================================================================
-    // Screen 3: SlotConfirm (protagonist only — in-tab final confirmation)
+    // 교체 확인
     // =========================================================================
 
     private void RenderSlotConfirm(OfficerFamily family, Dictionary<ushort, string> nameCache, ushort? currentYear)
@@ -869,7 +801,7 @@ internal sealed class FamilyDetailsTab
             ? ResolveDisplayName(slot.SpouseId, nameCache, "이름 미상")
             : "비어 있음";
         string afterName = ResolveDisplayName(after.Id, nameCache, "이름 미상");
-        ushort beforeFace = 0;
+        ushort? beforeFace = null;
         if (slot.SpouseId != 0)
         {
             var beforePerson = snap.Spouses.FirstOrDefault(x => x.Id == slot.SpouseId);
@@ -879,29 +811,26 @@ internal sealed class FamilyDetailsTab
         string afterAge = FormatAge(after.Birth, currentYear);
         string afterIntimacy = FormatIntimacy(snap.Hero.Id, after.Id);
 
-        SafeShow(
-            $"교체 대상\n슬롯 {req.Index + 1}\n{Trim(beforeName, 4)}  →  {Trim(afterName, 4)}",
-            "안내 사항\n기존 혼인 관계가 유지됩니다\n기존 자녀 정보도 유지됩니다\n새 가능성은 0%로 초기화됩니다\n확인 시 즉시 반영됩니다",
-            "",
-            "교체 전후\n",
-            $"최종 확인\n슬롯 {req.Index + 1}: {Trim(beforeName, 4)} → {Trim(afterName, 4)} 교체할까요?");
-
-        string beforeLabel = slot.SpouseId != 0 ? Trim(beforeName, 5) : "비어 있음";
-        SafeShowBadge(WideBadgeStart + 0,
-            $"교체 전 (슬롯 {req.Index + 1})\n배우자   {beforeName}\n상태     {slot.State}",
-            GetOrBuildWidePortraitBadge(beforeFace, selected: false, beforeLabel, $"슬롯 {req.Index + 1}", SubTextSepia));
+        bool beforeShown = SafeShowBadge(WideBadgeStart,
+            $"교체 전  {beforeName}\n슬롯   {req.Index + 1}번\n상태   {(slot.SpouseId == 0 ? "비어 있음" : slot.State)}",
+            GetOrBuildWidePortraitBadge(beforeFace, selected: false, beforeName, "교체 전"));
 
         SafeShowBadge(WideBadgeStart + 1,
             $"교체 내용\n슬롯 {req.Index + 1}\n{beforeName} → {afterName}",
             GetArrowBadge());
 
-        SafeShowBadge(WideBadgeStart + 2,
-            $"교체 후 (슬롯 {req.Index + 1})\n배우자   {afterName}\n연령     {afterAge}\n친밀     {afterIntimacy}\n새 가능성  0%",
-            GetOrBuildWidePortraitBadge(afterFace, selected: true, Trim(afterName, 5), "가능성 0%", SubTextReady));
+        bool afterShown = SafeShowBadge(WideBadgeStart + 2,
+            $"교체 후  {afterName}\n연령     {afterAge}\n친밀     {afterIntimacy}\n새 가능성  0%",
+            GetOrBuildWidePortraitBadge(afterFace, selected: true, afterName, "교체 후", SubTextReady));
 
-        // Only Confirm (0) and Cancel (1); slots 2 and 3 remain hidden.
-        SafeShowButton(0, "최종 교체 확인", true);
-        SafeShowButton(1, "교체 취소", true);
+        // 긴 이름과 배지 표시 실패 시에는 본문에서도 대상을 확인할 수 있게 한다.
+        bool showNames = !beforeShown || !afterShown || beforeName.Length > 7 || afterName.Length > 7;
+        string confirmation = showNames
+            ? $"{Trim(beforeName, 10)}  →  {Trim(afterName, 10)}"
+            : "확인하면 즉시 교체됩니다";
+        SafeShow(SwapNotice, "", "", $"슬롯 {req.Index + 1}    교체 전후", $"최종 확인\n{confirmation}");
+        SafeShowButton(0, "최종 교체 확인", true, 200);
+        SafeShowButton(1, "교체 취소", true, 200);
     }
 
     // =========================================================================
@@ -935,7 +864,7 @@ internal sealed class FamilyDetailsTab
         }
         catch (Exception e)
         {
-            reason = Sanitize(e.Message);
+            reason = DisplayError(e.Message);
             return false;
         }
     }
@@ -985,16 +914,23 @@ internal sealed class FamilyDetailsTab
     private static bool IsChildDeceased(Person ch, ushort? currentYear) =>
         currentYear.HasValue && ch.Death > 0 && ch.Death < currentYear.Value;
 
+    // 짧은 툴팁의 본문은 세 줄까지 표시된다.
+    private string FormatSpouseDetails(ushort targetId, Person spouse, ushort? currentYear)
+    {
+        string age = FormatAge(spouse.Birth, currentYear);
+        string intimacy = FormatIntimacy(targetId, spouse.Id);
+        if (age == "-")
+            return intimacy == "-" ? "" : $"친밀   {intimacy}";
+        return intimacy == "-" ? $"연령   {age}" : $"연령   {age}    친밀   {intimacy}";
+    }
+
     private string BuildSpouseTooltip(OfficerFamily family, Person sp, Slot? slot,
         Dictionary<ushort, string> cache, ushort? currentYear)
     {
-        var lines = new List<string>(4);
-        string age = FormatAge(sp.Birth, currentYear);
-        if (age != "-")
-            lines.Add($"연령   {age}");
-        string intimacy = FormatIntimacy(family.Target.Id, sp.Id);
-        if (intimacy != "-")
-            lines.Add($"친밀   {intimacy}");
+        var lines = new List<string>(3);
+        string details = FormatSpouseDetails(family.Target.Id, sp, currentYear);
+        if (details.Length > 0)
+            lines.Add(details);
 
         var kids = ChildrenOf(family.Target, sp, family.Children);
         if (kids.Length == 0)
@@ -1033,12 +969,9 @@ internal sealed class FamilyDetailsTab
         Dictionary<ushort, string> cache, ushort? currentYear)
     {
         var lines = new List<string>(3);
-        string age = FormatAge(sp.Birth, currentYear);
-        if (age != "-")
-            lines.Add($"연령   {age}");
-        string intimacy = FormatIntimacy(snap.Hero.Id, sp.Id);
-        if (intimacy != "-")
-            lines.Add($"친밀   {intimacy}");
+        string details = FormatSpouseDetails(snap.Hero.Id, sp, currentYear);
+        if (details.Length > 0)
+            lines.Add(details);
 
         var kids = ChildrenOf(snap, sp);
         if (kids.Length == 0)
@@ -1061,26 +994,18 @@ internal sealed class FamilyDetailsTab
     private string BuildChildTooltip(OfficerFamily family, Person ch, bool hasName,
         ushort? currentYear, Dictionary<ushort, string> cache)
     {
-        var lines = new List<string>(6);
+        var lines = new List<string>(3);
         bool unborn = IsChildUnborn(ch, currentYear);
         bool deceased = IsChildDeceased(ch, currentYear);
 
-        string status = unborn ? "미등장" : deceased ? "사망" : hasName ? "등장 중" : "미확인";
-        lines.Add($"상태   {status}");
+        string status = unborn ? "미등장" : deceased ? $"사망   {ch.Death}년" : hasName ? "등장 중" : "미확인";
+        string age = !unborn && !deceased && hasName ? FormatAge(ch.Birth, currentYear) : "-";
+        lines.Add(age == "-" ? $"상태   {status}" : $"상태   {status}    연령   {age}");
 
-        if (!unborn && !deceased && hasName)
-        {
-            string age = FormatAge(ch.Birth, currentYear);
-            if (age != "-")
-                lines.Add($"연령   {age}");
-        }
-
-        if (ch.Birth > 0)
-            lines.Add($"출생   {ch.Birth}년");
-        if (ch.Appearance > 0)
-            lines.Add($"등장   {ch.Appearance}년");
-        if (deceased)
-            lines.Add($"사망   {ch.Death}년");
+        string birth = ch.Birth > 0 ? $"출생   {ch.Birth}년" : "";
+        string appearance = ch.Appearance > 0 ? $"등장   {ch.Appearance}년" : "";
+        if (birth.Length > 0 || appearance.Length > 0)
+            lines.Add($"{birth}    {appearance}".Trim());
 
         string? fatherName = ch.Father != 0 && family.RelatedParents.TryGetValue(ch.Father, out var fp)
             ? ResolveNameOrEmpty(fp.Id, cache)
@@ -1104,7 +1029,7 @@ internal sealed class FamilyDetailsTab
         return string.Join("\n", lines);
     }
 
-    private string BuildSlotTooltip(Slot slot, string spName, bool isSelected, Dictionary<ushort, string> cache)
+    private string BuildSlotTooltip(Slot slot, bool canSwap, Dictionary<ushort, string> cache)
     {
         var lines = new List<string>(4);
         lines.Add($"상태   {(slot.SpouseId == 0 ? "비어 있음" : slot.State)}");
@@ -1117,9 +1042,7 @@ internal sealed class FamilyDetailsTab
             if (slot.ChildId != 0)
                 lines.Add($"자녀   {ResolveDisplayName(slot.ChildId, cache, "이름 미상")}");
         }
-        lines.Add($"교체   {(slot.Swappable ? "가능" : "불가")}");
-        if (isSelected)
-            lines.Add("현재 선택된 슬롯");
+        lines.Add($"교체   {(canSwap ? "가능" : "불가")}");
         return string.Join("\n", lines);
     }
 
@@ -1177,7 +1100,7 @@ internal sealed class FamilyDetailsTab
         OfficerDetailsTab.Show(a, b, c, d, e);
     }
 
-    private void SafeShowButton(int slot, string label, bool enabled)
+    private void SafeShowButton(int slot, string label, bool enabled, int offset = 0)
     {
         if (slot is < 0 or >= OfficerDetailsTab.ButtonSlots)
             return;
@@ -1186,7 +1109,8 @@ internal sealed class FamilyDetailsTab
             return;
         try
         {
-            OfficerDetailsTab.ShowButton(slot, clean, enabled);
+            // 열린 창에서는 버튼 너비가 고정되므로 위치만 바꾼다.
+            OfficerDetailsTab.ShowButton(slot, clean, 940 + slot * 200 + offset, 812, 180, enabled);
         }
         catch (Exception e)
         {
@@ -1194,10 +1118,19 @@ internal sealed class FamilyDetailsTab
         }
     }
 
-    private void SafeShowBadge(int slot, string description, byte[] g1t)
+    private void ShowSmallPortrait(int index, Person person, string name, string tooltip, bool selected)
     {
-        if (!UiArt.IsValidSingleG1T(g1t))
-            return;
+        string label = Trim(name, 4);
+        if (label != name)
+            tooltip = $"{name}\n{tooltip}";
+        byte[] badge = GetOrBuildEffectPortraitBadge(ResolveFaceId(person), selected);
+        SafeShowBadge(EffectBadgeStart + index, $"{label}\n{tooltip}", badge);
+    }
+
+    private bool SafeShowBadge(int slot, string description, byte[]? g1t)
+    {
+        if (g1t is null || !UiArt.IsValidSingleG1T(g1t))
+            return false;
         string clean = description.Replace('\0', ' ').Replace('\r', ' ');
         if (slot >= EffectBadgeStart && !clean.Contains('\n'))
             clean += "\n";
@@ -1205,11 +1138,12 @@ internal sealed class FamilyDetailsTab
             clean = clean[..(MaxBadgeDescChars - 1)] + "…";
         try
         {
-            OfficerDetailsTab.ShowBadge(slot, clean, g1t);
+            return OfficerDetailsTab.ShowBadge(slot, clean, g1t) == 0;
         }
         catch (Exception e)
         {
             log($"무장정보 탭 배지 표시 실패 (slot={slot}): {e.Message}");
+            return false;
         }
     }
 
@@ -1239,7 +1173,24 @@ internal sealed class FamilyDetailsTab
             badgeCache.Clear();
     }
 
-    // Slot 4..9 (174x32 on screen): square portrait on left, 100% transparent elsewhere.
+    private byte[]? GetOrBuildSummaryBadge(string[] counts)
+    {
+        var key = new BadgeCacheKey(3, null, false, string.Join("\n", counts), "", 0);
+        if (badgeCache.TryGetValue(key, out var cached))
+            return cached;
+
+        byte[]? text = RenderTextStripBgra(["배우자", "자녀", "부모", "형제"], counts, BadgeTexW);
+        if (text is null)
+            return null;
+
+        byte[] built = UiArt.CreateG1T(BadgeTexW, BadgeTexH, px =>
+            DrawBadgeText(px, text, 0, SubTextSepia, NameText));
+        EnsureBadgeCacheCapacity();
+        badgeCache[key] = built;
+        return built;
+    }
+
+    // 4~9번 배지의 이름은 매니저가 가로 중앙에 그린다.
     private byte[] GetOrBuildEffectPortraitBadge(ushort faceId, bool selected)
     {
         var key = new BadgeCacheKey(1, faceId, selected, "", "", 0);
@@ -1252,8 +1203,8 @@ internal sealed class FamilyDetailsTab
 
         byte[] built = UiArt.CreateG1T(BadgeTexW, BadgeTexH, px =>
         {
-            // Square portrait box: 40x56 inside 256x64 ~= 27.2x28.0 on 174x32.
-            const int x0 = 4, y0 = 4, w = 40, h = 56;
+            // 174×32에서 약 30×30. 네 글자 이름의 시작점은 왼쪽에서 43px이다.
+            const int x0 = 3, y0 = 2, w = 44, h = 60;
             byte fr = R(frameColor), fg = G(frameColor), fb = B(frameColor);
             FillRect(px, BadgeTexW, x0, y0, w, h, fr, fg, fb, 255);
             if (selected)
@@ -1268,53 +1219,66 @@ internal sealed class FamilyDetailsTab
         return built;
     }
 
-    // Slot 1..3 (216x50 on screen): maximized square portrait on left + anti-aliased Korean text on transparent canvas.
-    private byte[] GetOrBuildWidePortraitBadge(ushort faceId, bool selected, string line1, string line2, uint line2Rgb = SubTextSepia)
+    // 1~3번 배지는 216×50이므로 초상화 옆에 이름을 배치한다.
+    private byte[]? GetOrBuildWidePortraitBadge(ushort? faceId, bool selected, string line1, string line2,
+        uint line2Rgb = SubTextSepia)
     {
         var key = new BadgeCacheKey(2, faceId, selected, line1, line2, line2Rgb);
         if (badgeCache.TryGetValue(key, out var cached))
             return cached;
 
-        byte[] portrait128 = GetPortraitPixels128(faceId);
-        byte[]? textRaw = RenderTextStripBgra(line1, line2, TextCanvasW, BadgeTexH);
+        byte[]? portrait128 = faceId.HasValue ? GetPortraitPixels128(faceId.Value) : null;
+        // 이름만 표시하는 경우 초상화와 이름을 한 묶음으로 가운데에 놓는다.
+        int x0 = line2.Length == 0 ? Math.Max(0, (BadgeTexW - TextCanvasX - line1.Length * 25) / 2) : 0;
+        int textX = x0 + TextCanvasX;
+        byte[]? text = RenderTextStripBgra([line1], line2.Length == 0 ? [] : [line2], BadgeTexW - textX - 4);
+        if (text is null)
+            return null;
         uint frameColor = selected ? FrameSelected : FrameNormal;
         int border = selected ? 3 : 2;
-        byte l2r = R(line2Rgb), l2g = G(line2Rgb), l2b = B(line2Rgb);
 
         byte[] built = UiArt.CreateG1T(BadgeTexW, BadgeTexH, px =>
         {
-            // Maximized square portrait box: 56x60 inside 256x64 ~= 47.3x46.9 on 216x50.
-            const int x0 = 2, y0 = 2, w = 56, h = 60;
-            byte fr = R(frameColor), fg = G(frameColor), fb = B(frameColor);
-            FillRect(px, BadgeTexW, x0, y0, w, h, fr, fg, fb, 255);
-            if (selected)
-                StrokeRect(px, BadgeTexW, x0 + border, y0 + border, w - border * 2, h - border * 2,
-                    R(FrameInnerDark), G(FrameInnerDark), B(FrameInnerDark));
-            int inset = selected ? border + 1 : border;
-            BlitPortrait128(px, BadgeTexW, portrait128, x0 + inset, y0 + inset, w - inset * 2, h - inset * 2);
-
-            if (textRaw is not null && textRaw.Length == TextCanvasW * BadgeTexH * 4)
+            // 59×64 텍스처 영역은 화면에서 약 50×50이다.
+            const int w = 59, h = BadgeTexH;
+            if (portrait128 is not null)
             {
-                for (int y = 0; y < BadgeTexH; y++)
-                {
-                    int srcRow = y * TextCanvasW * 4;
-                    for (int x = 0; x < TextCanvasW; x++)
-                    {
-                        int si = srcRow + x * 4;
-                        byte a1 = textRaw[si + 2]; // red channel = line1 alpha
-                        byte a2 = textRaw[si + 1]; // green channel = line2 alpha
-                        if (a1 > 0)
-                            UiArt.SetPixel(px, BadgeTexW, TextCanvasX + x, y, 0x2B, 0x21, 0x18, a1);
-                        else if (a2 > 0)
-                            UiArt.SetPixel(px, BadgeTexW, TextCanvasX + x, y, l2r, l2g, l2b, a2);
-                    }
-                }
+                FillRect(px, BadgeTexW, x0, 0, w, h, R(frameColor), G(frameColor), B(frameColor), 255);
+                if (selected)
+                    StrokeRect(px, BadgeTexW, x0 + border, border, w - border * 2, h - border * 2,
+                        R(FrameInnerDark), G(FrameInnerDark), B(FrameInnerDark));
+                int inset = selected ? border + 1 : border;
+                BlitPortrait128(px, BadgeTexW, portrait128, x0 + inset, inset, w - inset * 2, h - inset * 2);
             }
+            else if (selected)
+            {
+                StrokeRect(px, BadgeTexW, x0, 0, w, h, R(frameColor), G(frameColor), B(frameColor));
+            }
+
+            DrawBadgeText(px, text, textX, NameText, line2Rgb);
         });
 
         EnsureBadgeCacheCapacity();
         badgeCache[key] = built;
         return built;
+    }
+
+    private static void DrawBadgeText(Span<byte> px, byte[] text, int left, uint firstColor, uint secondColor)
+    {
+        int width = text.Length / (BadgeTexH * 4);
+        for (int y = 0; y < BadgeTexH; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int index = (y * width + x) * 4;
+                byte first = text[index + 2];
+                byte alpha = first != 0 ? first : text[index + 1];
+                if (alpha == 0)
+                    continue;
+                uint color = first != 0 ? firstColor : secondColor;
+                UiArt.SetPixel(px, BadgeTexW, left + x, y, R(color), G(color), B(color), alpha);
+            }
+        }
     }
 
     // Slot 2 in SlotConfirm: transparent canvas with a clean centered antique-gold right arrow.
@@ -1408,13 +1372,13 @@ internal sealed class FamilyDetailsTab
     private static byte B(uint rgb) => (byte)(rgb & 0xFF);
 
     // =========================================================================
-    // Safe Managed Win32 GDI Korean Text Renderer (for Badges 1..3)
+    // GDI 한글 배지 렌더링
     // =========================================================================
 
-    private static byte[]? RenderTextStripBgra(string line1, string line2, int width, int height)
+    private static byte[]? RenderTextStripBgra(string[] first, string[] second, int width)
     {
-        if (width <= 0 || height <= 0 || (string.IsNullOrEmpty(line1) && string.IsNullOrEmpty(line2)))
-            return null;
+        const int height = BadgeTexH;
+        bool summary = first.Length > 1;
 
         IntPtr hdc = IntPtr.Zero;
         IntPtr hBitmap = IntPtr.Zero;
@@ -1422,7 +1386,6 @@ internal sealed class FamilyDetailsTab
         IntPtr font1 = IntPtr.Zero;
         IntPtr font2 = IntPtr.Zero;
         IntPtr oldFont = IntPtr.Zero;
-        bool hasOldFont = false;
 
         try
         {
@@ -1450,50 +1413,43 @@ internal sealed class FamilyDetailsTab
             oldBitmap = SelectObject(hdc, hBitmap);
             SetBkMode(hdc, TransparentBkMode);
 
-            const uint format = DtLeft | DtVCenter | DtSingleLine | DtNoPrefix | DtEndEllipsis;
-
-            if (!string.IsNullOrEmpty(line1))
+            // 첫 행은 R, 둘째 행은 G 채널에 글자 투명도를 기록한다.
+            void DrawRow(string[] columns, int top, int bottom)
             {
-                font1 = CreateFontW(-25, 0, 0, 0, FwSemiBold, 0, 0, 0, DefaultCharset,
-                    0, 0, AntialiasedQuality, 0, "Malgun Gothic");
-                if (font1 != IntPtr.Zero)
+                uint format = DtVCenter | DtSingleLine | DtNoPrefix | DtEndEllipsis;
+                if (columns.Length > 1)
+                    format |= DtCenter;
+                int columnWidth = width / columns.Length;
+                for (int i = 0; i < columns.Length; i++)
                 {
-                    oldFont = SelectObject(hdc, font1);
-                    hasOldFont = true;
-                    SetTextColor(hdc, ColorRefRed);
-                    var r1 = new GdiRect
+                    var rect = new GdiRect
                     {
-                        Left = 0,
-                        Top = string.IsNullOrEmpty(line2) ? 16 : 5,
-                        Right = width,
-                        Bottom = string.IsNullOrEmpty(line2) ? 50 : 34,
+                        Left = i * columnWidth,
+                        Top = top,
+                        Right = (i + 1) * columnWidth,
+                        Bottom = bottom,
                     };
-                    DrawTextW(hdc, line1, line1.Length, ref r1, format);
+                    DrawTextW(hdc, columns[i], columns[i].Length, ref rect, format);
                 }
             }
 
-            if (!string.IsNullOrEmpty(line2))
+            font1 = CreateFontW(summary ? -17 : -25, 0, 0, 0, summary ? FwNormal : FwSemiBold, 0, 0, 0,
+                DefaultCharset, 0, 0, AntialiasedQuality, 0, "Malgun Gothic");
+            if (font1 == IntPtr.Zero)
+                return null;
+            oldFont = SelectObject(hdc, font1);
+            SetTextColor(hdc, ColorRefRed);
+            DrawRow(first, second.Length == 0 ? 16 : 3, second.Length == 0 ? 50 : 34);
+
+            if (second.Length > 0)
             {
-                font2 = CreateFontW(-19, 0, 0, 0, FwNormal, 0, 0, 0, DefaultCharset,
-                    0, 0, AntialiasedQuality, 0, "Malgun Gothic");
-                if (font2 != IntPtr.Zero)
-                {
-                    IntPtr prev = SelectObject(hdc, font2);
-                    if (!hasOldFont)
-                    {
-                        oldFont = prev;
-                        hasOldFont = true;
-                    }
-                    SetTextColor(hdc, ColorRefGreen);
-                    var r2 = new GdiRect
-                    {
-                        Left = 0,
-                        Top = 34,
-                        Right = width,
-                        Bottom = 60,
-                    };
-                    DrawTextW(hdc, line2, line2.Length, ref r2, format);
-                }
+                font2 = CreateFontW(summary ? -18 : -17, 0, 0, 0, summary ? FwSemiBold : FwNormal, 0, 0, 0,
+                    DefaultCharset, 0, 0, AntialiasedQuality, 0, "Malgun Gothic");
+                if (font2 == IntPtr.Zero)
+                    return null;
+                SelectObject(hdc, font2);
+                SetTextColor(hdc, ColorRefGreen);
+                DrawRow(second, 34, 62);
             }
 
             GdiFlush();
@@ -1507,7 +1463,7 @@ internal sealed class FamilyDetailsTab
         }
         finally
         {
-            if (hasOldFont && hdc != IntPtr.Zero && oldFont != IntPtr.Zero)
+            if (hdc != IntPtr.Zero && oldFont != IntPtr.Zero)
                 SelectObject(hdc, oldFont);
             if (font1 != IntPtr.Zero)
                 DeleteObject(font1);
@@ -1527,7 +1483,7 @@ internal sealed class FamilyDetailsTab
     private const int FwSemiBold = 600;
     private const uint DefaultCharset = 1;
     private const uint AntialiasedQuality = 4;
-    private const uint DtLeft = 0x0;
+    private const uint DtCenter = 0x1;
     private const uint DtVCenter = 0x4;
     private const uint DtSingleLine = 0x20;
     private const uint DtNoPrefix = 0x800;
@@ -1610,6 +1566,24 @@ internal sealed class FamilyDetailsTab
     // =========================================================================
     // Text Utilities
     // =========================================================================
+
+    private static string FormatNotice(string title, string message)
+    {
+        string text = Trim(message, 22);
+        if (text.Length <= 11)
+            return $"{title}\n{text}";
+
+        int split = text.LastIndexOf(' ', 11);
+        if (split < 1 || text.Length - split > 12)
+            split = 11;
+        return $"{title}\n{text[..split]}\n{text[split..].TrimStart()}";
+    }
+
+    private static string DisplayError(string message)
+    {
+        string clean = Sanitize(message).Replace(" ID", "", StringComparison.Ordinal);
+        return clean.Any(char.IsAsciiLetter) ? "가족 정보를 확인할 수 없습니다" : clean;
+    }
 
     private static string Sanitize(string text)
     {
