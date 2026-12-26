@@ -130,9 +130,7 @@ public sealed class FamilyMod : ScriptMod
         }
     }
 
-    private void Open() => OpenScreen(focusSlots: false, fromDetailsTab: false);
-
-    private void OpenScreen(bool focusSlots, bool fromDetailsTab, ushort sourceOfficerId = 0)
+    private void Open()
     {
         if (scene != null)
             return;
@@ -148,22 +146,6 @@ public sealed class FamilyMod : ScriptMod
 
         Refresh();
 
-        if (focusSlots && snapshot is { Slots: { Length: 3 } slots } s)
-        {
-            int offSlotIdx = Array.FindIndex(s.Spouses, sp => !slots.Any(sl => sl.SpouseId == sp.Id));
-            if (offSlotIdx >= 0)
-            {
-                selectedSpouseIndex = offSlotIdx;
-                spousePage = offSlotIdx / SpousesPerPage;
-                SetStatus($"임신 슬롯 관리: 슬롯 밖 배우자 '{OfficerName(s.Spouses[offSlotIdx].Id)}' 선택됨 · 교체할 비임신 슬롯(1~3)을 누르십시오.",
-                    StatusNeutral);
-            }
-            else if (s.Spouses.Length > 0)
-            {
-                SetStatus("임신 슬롯 관리: 모든 배우자가 슬롯에 등록되어 있습니다.", StatusNeutral);
-            }
-        }
-
         scene = new UiScene();
         try
         {
@@ -171,6 +153,10 @@ public sealed class FamilyMod : ScriptMod
             form.Clicked = Click;
             form.Closing = (_, _) => Cleanup();
             form.Resumed = OnFormResumed;
+
+            // Build rows BEFORE HoldCityEventsFor() so a managed error never enqueues a stray city_hold.
+            var initialState = BuildViewState();
+            var initialRows = BuildInitialRows(initialState);
 
             // Schedule game-thread callback BEFORE form.Show() so city_hold sits under
             // the queued Form state (CDataSelectState) and still ticks while Form is on top.
@@ -192,10 +178,9 @@ public sealed class FamilyMod : ScriptMod
                 Log($"자동 화면 표시 예약 실패: {e.Message}");
             }
 
-            var initialState = BuildViewState();
             form.Show(DialogKind.Form,
                 "가족정보 및 임신 슬롯",
-                BuildInitialRows(initialState),
+                initialRows,
                 confirmCloses: true,
                 caption: "배우자를 선택하고 슬롯을 고른 뒤 교체 확인을 누르십시오.");
 
@@ -204,23 +189,9 @@ public sealed class FamilyMod : ScriptMod
         }
         catch (Exception e)
         {
+            Log($"화면 열기 실패: {e.Message}");
             Cleanup();
-            if (!fromDetailsTab)
-            {
-                Log($"화면 열기 실패: {e.Message}");
-                throw;
-            }
-
-            if (e is EngineCallException { Status: ConnectionStatus.StaleSession })
-            {
-                Log($"무장정보 탭에서 화면 열기 보류 (1.2.65 UI 세션 미동기화): {e.Message}");
-                SetDetailsNotice(sourceOfficerId, "기능 메뉴(톱니→기능)를 1회 연 뒤 다시 누르거나 기능 메뉴에서 여십시오.");
-            }
-            else
-            {
-                Log($"무장정보 탭에서 화면 열기 실패: {e.Message}");
-                SetDetailsNotice(sourceOfficerId, "상세 화면을 열 수 없습니다. 기능→가족정보 및 임신 슬롯을 이용하십시오.");
-            }
+            throw;
         }
     }
 
@@ -1124,7 +1095,7 @@ public sealed class FamilyMod : ScriptMod
         string childBody = childNames.Length == 0 ? "없음" : FormatNameLines(childNames, maxLineChars: 27, maxLines: 2);
 
         string firstSection =
-            $"가족 현황\n배우자 {spouseCountText} · 자녀 {family.Children.Length}명\n{(family.IsProtagonist ? "주인공 · 관리 가능" : "일반 무장 · 조회 전용")}";
+            $"가족 현황\n배우자 {spouseCountText} · 자녀 {family.Children.Length}명\n{(family.IsProtagonist ? "주인공 · 기능 메뉴 관리" : "일반 무장 · 조회 전용")}";
         string secondSection = $"배우자 ({spouseCountText})\n{spouseBody}";
         string thirdSection = $"부모 · 형제\n부: {fatherText} · 모: {motherText}\n{siblingLine}";
         string fourthSection = $"자녀 ({family.Children.Length}명)\n{childBody}";
@@ -1166,33 +1137,18 @@ public sealed class FamilyMod : ScriptMod
 
         OfficerDetailsTab.Show(firstSection, secondSection, thirdSection, fourthSection, fifthSection);
 
-        bool canOpenDetails = family.IsProtagonist && rosterScene == null;
-        bool canManageSlots = canOpenDetails && family.Slots is { Length: 3 };
-        ShowDetailsButtons(canOpenDetails, canManageSlots);
+        // ModManager 1.2.65 does not support safe modal transition from OfficerDetailsClicked:
+        // click_officer_button does not initialize native_ui_session.source/native_ui_active, and
+        // pushing CTimeWaitState/CDataSelectState over InfoCharaDialog softlocks input.
+        ShowDetailsButtons(canOpenDetails: false, canManageSlots: false);
     }
 
     private void HandleOfficerDetailsClicked(int slot, ushort officerId)
     {
         if (slot != DetailsBtnFamily && slot != DetailsBtnSlots)
             return;
-        if (scene != null || rosterScene != null)
-            return;
-        if (World.SessionId == 0)
-        {
-            SetDetailsNotice(officerId, "세이브를 불러온 뒤 이용하십시오.");
-            return;
-        }
-
-        bool isHero = false;
-        try { isHero = World.Protagonist?.GetComponent<OfficerComponent>()?.Id == officerId; }
-        catch { isHero = false; }
-        if (!isHero)
-        {
-            SetDetailsNotice(officerId, "주인공 무장 정보에서만 열 수 있습니다.");
-            return;
-        }
-
-        OpenScreen(focusSlots: slot == DetailsBtnSlots, fromDetailsTab: true, sourceOfficerId: officerId);
+        Log($"무장정보 탭에서 상세 화면 직접 호출 차단됨 (ModManager 1.2.65 미지원, slot={slot}, officer={officerId})");
+        SetDetailsNotice(officerId, "상세 화면은 우측 상단 톱니→기능→가족정보 및 임신 슬롯에서 여십시오.");
     }
 
     private void ShowDetailsButtons(bool canOpenDetails, bool canManageSlots)
