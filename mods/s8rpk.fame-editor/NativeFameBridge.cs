@@ -1,6 +1,6 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using S8.Scripting;
 
 namespace S8FameEditor;
@@ -12,7 +12,8 @@ internal enum FameKind : byte
     Infamy = 2,
 }
 
-// Verified against SAN8RPK.exe (PE TimeDateStamp 0x69A67ED1), SAN8RPK.pdb, and S8ModManager sources.
+// Minimal verified bridge for SAN8RPK.exe (PE TimeDateStamp 0x69A67ED1).
+// Hooks ONLY san8r::InfoFameLayout::vftable (0x026FB978) slot 0 (dtor) and slot 1 (Operate).
 internal sealed unsafe class NativeFameBridge
 {
     private const uint ExpectedGameBuild = 0x69A67ED1;
@@ -26,25 +27,23 @@ internal sealed unsafe class NativeFameBridge
 
     // VTables & verified slots
     private const ulong PersonDialogVtableRva = 0x025AA848;
-    private const ulong BasicPageVtableRva = 0x026F9768;          // san8r::InfoDetailPersonDefault::vftable
-    private const int BasicPageUpdateDataSlotOffset = 0x238;       // slot 71: UpdateData
-    private const ulong BasicPageUpdateDataRva = 0x01CC3200;       // san8r::InfoDetailPersonDefault::UpdateData
     private const ulong FameLayoutVtableRva = 0x026FB978;
     private const ulong FameLayoutDtorRva = 0x006AEBF0;      // slot 0 (+0x000)
     private const ulong FameLayoutOperateRva = 0x01EDFBC0;   // slot 1 (+0x008)
 
-    // Field offsets
+    // Field offsets (verified from SAN8RPK.pdb)
     private const int ControlParentOffset = 0x008;           // ICmnControl::m_pParent
     private const int ControlViewPosOffset = 0x020;          // ICmnControl::m_View.m_Pos (FloatPoint)
     private const int ControlStatusFlagsOffset = 0x040;      // ICmnControl::m_Status.m_Status.flags (uint)
     private const int LayoutSLayoutOffset = 0x098;           // CCmnLayout::m_pSLayout
     private const int LayoutRootPaneOffset = 0x0A0;          // CCmnLayout::m_pRootPane
+    private const int LayoutPrepareXOffset = 0x12C;          // CCmnLayout::m_nPrepareX (int)
+    private const int LayoutPrepareYOffset = 0x130;          // CCmnLayout::m_nPrepareY (int)
     private const int SLayoutSceneOffset = 0x010;            // CStaticScreenLayoutObject::m_pKSCLLayout
     private const int SceneNodesOffset = 0x018;              // CLayout node array
     private const int UiMakerPanesOffset = 0x148;            // CUILayout::m_cUIMaker.m_ppPane
     private const int UiMakerCountOffset = 0x150;            // CUILayout::m_cUIMaker.m_nPartsNum
     private const int TabDataOffset = 0x158;                 // CCmnTab::m_Data
-    private const int BasicPageFameLayoutOffset = 0x1C0;     // InfoDetailPersonDefault::m_pFameLayout
     private const int PersonDialogTabOffset = 0x598;         // CInfoDetailDlgBase<PersonData>::m_pTab
     private const int PersonDialogFocusOffset = 0x5C8;       // CInfoDetailDlgBase<PersonData>::m_pFocusData
     private const int PersonDialogLastDrawOffset = 0x5D8;    // CInfoDetailDlgBase<PersonData>::m_pLastDrawData
@@ -53,20 +52,18 @@ internal sealed unsafe class NativeFameBridge
     private const int PaneSizeHeightOffset = 0x0F2;          // CPaneBase::size_.height (short)
     private const int TextStyleBlockOffset = 0x1B8;          // CTextBoxPane alphaBlend_ + fontSetting_
     public const int TextStyleBlockSize = 0x264 - 0x1B8;     // 0xAC bytes (matches S8ModManager native_menus.inl)
-    private const int DialogSetOperatePadOffset = 0x120;     // CUILayout::SetIsOperatePad (slot 36)
 
-    // Native functions
+    // Native functions (verified from SAN8RPK.pdb)
     private const ulong GetMartialFameRva = 0x01711B90;
     private const ulong GetCulturalFameRva = 0x01711BA0;
     private const ulong GetBadFameRva = 0x01711BB0;
     private const ulong SetMartialFameRva = 0x01711BC0;
     private const ulong SetCulturalFameRva = 0x01711C00;
     private const ulong SetBadFameRva = 0x01711C40;
+    private const ulong PersonGetNameRva = 0x01713DB0;
 
     private const ulong FameLayoutSetPersonRva = 0x01CCF3A0;
-    private const ulong PersonDialogGetDisplayedDataRva = 0x000DBC20;
     private const ulong ControlIsShowRva = 0x01EDE760;
-    private const ulong ControlGetPosAbsRva = 0x01EDECA0;
     private const ulong LayoutMakeTextRva = 0x01EDAB20;
     private const ulong PaneGetPosAbsRva = 0x01D12120;
     private const ulong PaneGetTextUcs2Rva = 0x01D12620;
@@ -75,13 +72,7 @@ internal sealed unsafe class NativeFameBridge
     private const ulong PaneSetPosRva = 0x01D12640;
     private const ulong PaneSetFontColorRva = 0x01D167B0;
 
-    private const ulong GameStateManagerInstanceRva = 0x0000F0B0;
-    private const ulong PushCalculatorDialogRva = 0x00173120;
-
-    private const int CalculatorAcceptedResult = 0x7FFFFFFD;
-    private const int CalculatorViewPriority = 0x1A;
     private const int VkLButton = 0x01;
-
     private const ulong PointerMask = 0x0000FFFFFFFFFFFFUL;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -107,27 +98,6 @@ internal sealed unsafe class NativeFameBridge
         public int Bottom;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct CalculatorArgs
-    {
-        public int X;
-        public int Y;
-        public nint Title;
-        public int Min;
-        public int Max;
-        public int* ValuePtr;
-        public int ViewPrio;
-        public int Padding;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 0x40)]
-    private struct StdFunction64
-    {
-        [FieldOffset(0x00)] public nint Vtable;
-        [FieldOffset(0x08)] public long Token;
-        [FieldOffset(0x38)] public nint Impl;
-    }
-
     private static NativeFameBridge? activeInstance;
     private static int activeFlag;
 
@@ -136,15 +106,10 @@ internal sealed unsafe class NativeFameBridge
     private Action<string>? logger;
 
     private bool hooksInstalled;
-    private bool basicUpdateHookInstalled;
     private nint originalDtorPtr;
     private nint originalOperatePtr;
-    private nint originalBasicUpdatePtr;
-
-    private nint* funcBaseVtable;
-    private byte* calculatorStateNameAnsi;
-    private int* calculatorNumberOutput;
-    private bool unmanagedAllocated;
+    private nint installedDtorDetour;
+    private nint installedOperateDetour;
 
     public nint ModuleBase => moduleBase;
     public bool IsInstalled => hooksInstalled;
@@ -214,53 +179,31 @@ internal sealed unsafe class NativeFameBridge
         controller = panelController;
         logger = log;
 
-        EnsureUnmanagedBuffers();
-
         nint vtable = module + (nint)FameLayoutVtableRva;
         originalDtorPtr = module + (nint)FameLayoutDtorRva;
         originalOperatePtr = module + (nint)FameLayoutOperateRva;
 
-        nint dtorDetour = (nint)(delegate* unmanaged[Cdecl]<nint, uint, nint>)&OnFameLayoutDestroy;
-        nint operateDetour = (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&OnFameLayoutOperate;
+        installedDtorDetour = (nint)(delegate* unmanaged[Cdecl]<nint, uint, nint>)&OnFameLayoutDestroy;
+        installedOperateDetour = (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&OnFameLayoutOperate;
 
         activeInstance = this;
         Volatile.Write(ref activeFlag, 1);
 
         try
         {
-            GameCode.Write(vtable, BitConverter.GetBytes(dtorDetour));
-            GameCode.Write(vtable + sizeof(nint), BitConverter.GetBytes(operateDetour));
+            GameCode.Write(vtable, BitConverter.GetBytes(installedDtorDetour));
+            GameCode.Write(vtable + sizeof(nint), BitConverter.GetBytes(installedOperateDetour));
             hooksInstalled = true;
-
-            nint basicUpdateSlot = module + (nint)BasicPageVtableRva + BasicPageUpdateDataSlotOffset;
-            nint expectedBasicUpdate = module + (nint)BasicPageUpdateDataRva;
-            nint currentBasicUpdate = *(nint*)basicUpdateSlot;
-            if (currentBasicUpdate == expectedBasicUpdate)
-            {
-                originalBasicUpdatePtr = expectedBasicUpdate;
-                nint basicUpdateDetour = (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, nint, void>)&OnBasicPageUpdateData;
-                GameCode.Write(basicUpdateSlot, BitConverter.GetBytes(basicUpdateDetour));
-                basicUpdateHookInstalled = true;
-                log($"InfoFameLayout + InfoDetailPersonDefault::UpdateData vtable 연결 완료 (build={ExpectedGameBuild:X8}, module=0x{module:X}).");
-            }
-            else
-            {
-                log($"InfoFameLayout vtable 연결 완료 (build={ExpectedGameBuild:X8}, module=0x{module:X}, UpdateData 슬롯 건너뜀=0x{currentBasicUpdate:X}).");
-            }
+            log($"InfoFameLayout vtable 연결 완료 (build={ExpectedGameBuild:X8}, module=0x{module:X}, dtor=0x{installedDtorDetour:X}, operate=0x{installedOperateDetour:X}).");
             return true;
         }
         catch (Exception e)
         {
             Volatile.Write(ref activeFlag, 0);
-            TryRestoreVtableSlot(vtable, dtorDetour, originalDtorPtr);
-            TryRestoreVtableSlot(vtable + sizeof(nint), operateDetour, originalOperatePtr);
-            if (basicUpdateHookInstalled)
-            {
-                nint basicUpdateSlot = module + (nint)BasicPageVtableRva + BasicPageUpdateDataSlotOffset;
-                nint basicUpdateDetour = (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, nint, void>)&OnBasicPageUpdateData;
-                TryRestoreVtableSlot(basicUpdateSlot, basicUpdateDetour, originalBasicUpdatePtr);
-                basicUpdateHookInstalled = false;
-            }
+            TryRestoreVtableSlot(vtable, installedDtorDetour, originalDtorPtr);
+            TryRestoreVtableSlot(vtable + sizeof(nint), installedOperateDetour, originalOperatePtr);
+            installedDtorDetour = 0;
+            installedOperateDetour = 0;
             activeInstance = null;
             controller = null;
             log($"InfoFameLayout vtable 연결 실패: {e.Message}");
@@ -280,10 +223,8 @@ internal sealed unsafe class NativeFameBridge
 
         Volatile.Write(ref activeFlag, 0);
 
-        bool hasPendingCalculator = false;
         try
         {
-            hasPendingCalculator = controller?.HasActiveEdit ?? false;
             controller?.CleanupAllForUnload();
         }
         catch (Exception e)
@@ -292,80 +233,24 @@ internal sealed unsafe class NativeFameBridge
         }
 
         nint vtable = moduleBase + (nint)FameLayoutVtableRva;
-        nint dtorDetour = (nint)(delegate* unmanaged[Cdecl]<nint, uint, nint>)&OnFameLayoutDestroy;
-        nint operateDetour = (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&OnFameLayoutOperate;
+        bool dtorRestored = TryRestoreVtableSlot(vtable, installedDtorDetour, originalDtorPtr);
+        bool operateRestored = TryRestoreVtableSlot(vtable + sizeof(nint), installedOperateDetour, originalOperatePtr);
 
-        bool dtorRestored = TryRestoreVtableSlot(vtable, dtorDetour, originalDtorPtr);
-        bool operateRestored = TryRestoreVtableSlot(vtable + sizeof(nint), operateDetour, originalOperatePtr);
-        bool basicUpdateRestored = false;
-        if (basicUpdateHookInstalled)
-        {
-            nint basicUpdateSlot = moduleBase + (nint)BasicPageVtableRva + BasicPageUpdateDataSlotOffset;
-            nint basicUpdateDetour = (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, nint, void>)&OnBasicPageUpdateData;
-            basicUpdateRestored = TryRestoreVtableSlot(basicUpdateSlot, basicUpdateDetour, originalBasicUpdatePtr);
-            basicUpdateHookInstalled = false;
-        }
-
-        SafeLog($"InfoFameLayout vtable 해제 완료 (dtor={dtorRestored}, operate={operateRestored}, updateData={basicUpdateRestored}, pendingCalc={hasPendingCalculator}).");
+        SafeLog($"InfoFameLayout vtable 해제 완료 (dtor={dtorRestored}, operate={operateRestored}).");
 
         hooksInstalled = false;
+        installedDtorDetour = 0;
+        installedOperateDetour = 0;
         controller = null;
         if (activeInstance == this)
             activeInstance = null;
-
-        // If a calculator dialog is still open, keep the tiny unmanaged callback buffers alive so
-        // closing that dialog later cannot dereference freed memory.
-        if (!hasPendingCalculator && unmanagedAllocated)
-        {
-            FreeUnmanagedBuffers();
-        }
-    }
-
-    private void EnsureUnmanagedBuffers()
-    {
-        if (unmanagedAllocated)
-            return;
-
-        byte[] ansiName = Encoding.ASCII.GetBytes("CInputKeyDlgState\0");
-
-        funcBaseVtable = (nint*)NativeMemory.AllocZeroed(6, (nuint)sizeof(nint));
-        calculatorStateNameAnsi = (byte*)NativeMemory.AllocZeroed((nuint)ansiName.Length);
-        calculatorNumberOutput = (int*)NativeMemory.AllocZeroed(1, (nuint)sizeof(int));
-
-        Marshal.Copy(ansiName, 0, (nint)calculatorStateNameAnsi, ansiName.Length);
-
-        funcBaseVtable[0] = (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint>)&FuncCopy;
-        funcBaseVtable[1] = (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint>)&FuncMove;
-        funcBaseVtable[2] = (nint)(delegate* unmanaged[Cdecl]<nint, nint*, void>)&FuncDoCall;
-        funcBaseVtable[3] = (nint)(delegate* unmanaged[Cdecl]<nint, nint>)&FuncTargetType;
-        funcBaseVtable[4] = (nint)(delegate* unmanaged[Cdecl]<nint, byte, void>)&FuncDeleteThis;
-        funcBaseVtable[5] = (nint)(delegate* unmanaged[Cdecl]<nint, nint>)&FuncGet;
-
-        unmanagedAllocated = true;
-    }
-
-    private void FreeUnmanagedBuffers()
-    {
-        if (funcBaseVtable != null)
-        {
-            NativeMemory.Free(funcBaseVtable);
-            funcBaseVtable = null;
-        }
-        if (calculatorStateNameAnsi != null)
-        {
-            NativeMemory.Free(calculatorStateNameAnsi);
-            calculatorStateNameAnsi = null;
-        }
-        if (calculatorNumberOutput != null)
-        {
-            NativeMemory.Free(calculatorNumberOutput);
-            calculatorNumberOutput = null;
-        }
-        unmanagedAllocated = false;
     }
 
     private static bool TryRestoreVtableSlot(nint slotAddress, nint expectedCurrent, nint originalValue)
     {
+        if (expectedCurrent == 0)
+            return false;
+
         try
         {
             if (*(nint*)slotAddress != expectedCurrent)
@@ -444,88 +329,6 @@ internal sealed unsafe class NativeFameBridge
         }
     }
 
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void OnBasicPageUpdateData(nint basicPage, nint person, nint a3, nint a4)
-    {
-        var instance = activeInstance;
-        nint original = instance?.originalBasicUpdatePtr ?? 0;
-
-        if (original != 0)
-            ((delegate* unmanaged[Cdecl]<nint, nint, nint, nint, void>)original)(basicPage, person, a3, a4);
-
-        if (instance != null && Volatile.Read(ref activeFlag) != 0 && IsPlausiblePtr(basicPage))
-        {
-            try
-            {
-                nint fameLayout = *(nint*)(basicPage + BasicPageFameLayoutOffset);
-                if (IsPlausiblePtr(fameLayout))
-                    instance.controller?.OnBasicPageUpdated(fameLayout, person);
-            }
-            catch (Exception e)
-            {
-                instance.SafeLog($"OnBasicPageUpdateData 오류: {e.Message}");
-            }
-        }
-    }
-
-    // MSVC std::function<void(void*)> _Func_base vtable implementations (local SBO storage).
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static nint FuncCopy(nint self, nint where)
-    {
-        *(nint*)where = *(nint*)self;
-        *(long*)(where + 8) = *(long*)(self + 8);
-        return where;
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static nint FuncMove(nint self, nint where)
-    {
-        *(nint*)where = *(nint*)self;
-        *(long*)(where + 8) = *(long*)(self + 8);
-        return where;
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void FuncDoCall(nint self, nint* pState)
-    {
-        var instance = activeInstance;
-        if (instance == null || Volatile.Read(ref activeFlag) == 0 || pState == null)
-            return;
-
-        try
-        {
-            long token = *(long*)(self + 8);
-            nint state = *pState;
-            bool accepted = false;
-            int value = 0;
-
-            if (IsPlausiblePtr(state))
-            {
-                int result = *(int*)(state + 8);
-                accepted = result == CalculatorAcceptedResult;
-                if (accepted && instance.calculatorNumberOutput != null)
-                    value = *instance.calculatorNumberOutput;
-            }
-
-            instance.controller?.OnCalculatorCompleted(token, accepted, value);
-        }
-        catch (Exception e)
-        {
-            instance.SafeLog($"FuncDoCall 오류: {e.Message}");
-        }
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static nint FuncTargetType(nint self) => 0;
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void FuncDeleteThis(nint self, byte dealloc)
-    {
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static nint FuncGet(nint self) => self + 8;
-
     public static bool IsPlausiblePtr(nint ptr)
     {
         ulong value = unchecked((ulong)ptr);
@@ -561,26 +364,12 @@ internal sealed unsafe class NativeFameBridge
         return false;
     }
 
-    public nint GetFocusedPerson(nint dialog) => GetDisplayedPerson(dialog, out _);
-
+    // Plain memory reads only — zero native function calls.
     public nint GetDisplayedPerson(nint dialog, out string source)
     {
         source = "None";
         if (!IsPlausiblePtr(dialog))
             return 0;
-
-        try
-        {
-            nint displayed = ((delegate* unmanaged[Cdecl]<nint, nint>)(moduleBase + (nint)PersonDialogGetDisplayedDataRva))(dialog);
-            if (IsPlausiblePtr(displayed) && GetOfficerId(displayed) != 0)
-            {
-                source = "GetDisplayedData";
-                return displayed;
-            }
-        }
-        catch
-        {
-        }
 
         nint tab = *(nint*)(dialog + PersonDialogTabOffset);
         if (IsPlausiblePtr(tab))
@@ -610,6 +399,32 @@ internal sealed unsafe class NativeFameBridge
         return 0;
     }
 
+    public ushort GetOfficerId(nint person)
+    {
+        if (!IsPlausiblePtr(person))
+            return 0;
+        return *(ushort*)(person + PersonIdOffset);
+    }
+
+    public string ReadOfficerName(nint person)
+    {
+        if (!IsPlausiblePtr(person))
+            return "";
+
+        try
+        {
+            char* namePtr = ((delegate* unmanaged[Cdecl]<nint, char*>)(moduleBase + (nint)PersonGetNameRva))(person);
+            if (namePtr == null || !IsPlausiblePtr((nint)namePtr))
+                return "";
+
+            return Marshal.PtrToStringUni((nint)namePtr) ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
     public nint GetControlParent(nint ctrl)
     {
         if (!IsPlausiblePtr(ctrl))
@@ -625,20 +440,7 @@ internal sealed unsafe class NativeFameBridge
         return *(uint*)(ctrl + ControlStatusFlagsOffset);
     }
 
-    public bool TryGetControlAbsPos(nint ctrl, out float x, out float y)
-    {
-        x = 0;
-        y = 0;
-        if (!IsPlausiblePtr(ctrl))
-            return false;
-
-        ulong packed = ((delegate* unmanaged[Cdecl]<nint, ulong>)(moduleBase + (nint)ControlGetPosAbsRva))(ctrl);
-        x = unchecked((int)(packed & 0xFFFFFFFFUL));
-        y = unchecked((int)(packed >> 32));
-        return float.IsFinite(x) && float.IsFinite(y);
-    }
-
-    public bool TryWalkControlAbsPos(nint ctrl, out float x, out float y)
+    public bool TryWalkControlViewPos(nint ctrl, out float x, out float y)
     {
         x = 0;
         y = 0;
@@ -663,6 +465,33 @@ internal sealed unsafe class NativeFameBridge
         return true;
     }
 
+    public bool TryWalkLayoutPreparePos(nint ctrl, out float x, out float y)
+    {
+        x = 0;
+        y = 0;
+        if (!IsPlausiblePtr(ctrl))
+            return false;
+
+        int sumX = 0;
+        int sumY = 0;
+        nint current = ctrl;
+        for (int i = 0; i < 8 && IsPlausiblePtr(current); i++)
+        {
+            int px = *(int*)(current + LayoutPrepareXOffset);
+            int py = *(int*)(current + LayoutPrepareYOffset);
+            if (Math.Abs(px) <= 8192 && Math.Abs(py) <= 8192)
+            {
+                sumX += px;
+                sumY += py;
+            }
+            current = *(nint*)(current + ControlParentOffset);
+        }
+
+        x = sumX;
+        y = sumY;
+        return true;
+    }
+
     public bool TryGetLayoutScreenOrigin(
         nint fameLayout,
         out float screenX,
@@ -679,22 +508,22 @@ internal sealed unsafe class NativeFameBridge
 
         nint rootPane = GetLayoutRootPane(fameLayout);
         bool rootOk = rootPane != 0 && TryGetPaneAbsPos(rootPane, out rootAbsX, out rootAbsY);
-        bool ctrlOk = TryGetControlAbsPos(fameLayout, out float ctrlX, out float ctrlY);
-        bool walkOk = TryWalkControlAbsPos(fameLayout, out float walkX, out float walkY);
+        bool walkViewOk = TryWalkControlViewPos(fameLayout, out float viewX, out float viewY);
+        bool walkPrepOk = TryWalkLayoutPreparePos(fameLayout, out float prepX, out float prepY);
 
-        if (ctrlOk && (MathF.Abs(ctrlX) > 1f || MathF.Abs(ctrlY) > 1f))
+        if (walkViewOk && (MathF.Abs(viewX) > 1f || MathF.Abs(viewY) > 1f))
         {
-            screenX = ctrlX;
-            screenY = ctrlY;
-            originSource = "CtrlGetPosAbs";
+            screenX = viewX;
+            screenY = viewY;
+            originSource = "WalkViewPos";
             return rootOk;
         }
 
-        if (walkOk && (MathF.Abs(walkX) > 1f || MathF.Abs(walkY) > 1f))
+        if (walkPrepOk && (MathF.Abs(prepX) > 1f || MathF.Abs(prepY) > 1f))
         {
-            screenX = walkX;
-            screenY = walkY;
-            originSource = "WalkViewPos";
+            screenX = prepX;
+            screenY = prepY;
+            originSource = "WalkPreparePos";
             return rootOk;
         }
 
@@ -707,13 +536,6 @@ internal sealed unsafe class NativeFameBridge
         }
 
         return false;
-    }
-
-    public ushort GetOfficerId(nint person)
-    {
-        if (!IsPlausiblePtr(person))
-            return 0;
-        return *(ushort*)(person + PersonIdOffset);
     }
 
     public nint GetLayoutRootPane(nint fameLayout)
@@ -783,19 +605,6 @@ internal sealed unsafe class NativeFameBridge
         return ((delegate* unmanaged[Cdecl]<nint, int>)(moduleBase + (nint)ControlIsShowRva))(ctrl) != 0;
     }
 
-    public void SetDialogInputEnabled(nint dialog, bool enabled)
-    {
-        if (!IsPlausiblePtr(dialog))
-            return;
-
-        nint vtable = *(nint*)dialog;
-        if (!IsPlausiblePtr(vtable))
-            return;
-
-        ((delegate* unmanaged[Cdecl]<nint, byte, void>)*(nint*)(vtable + DialogSetOperatePadOffset))(
-            dialog, enabled ? (byte)1 : (byte)0);
-    }
-
     public bool TryGetPaneAbsPos(nint pane, out float x, out float y)
     {
         x = 0;
@@ -833,7 +642,14 @@ internal sealed unsafe class NativeFameBridge
         return Marshal.PtrToStringUni((nint)textPtr) ?? "";
     }
 
-    public nint CreateResetTextPane(nint fameLayout, int localX, int localY, int width, int height, nint styleSourcePane)
+    public nint CreateEditButtonPane(
+        nint fameLayout,
+        int localX,
+        int localY,
+        int width,
+        int height,
+        nint styleSourcePane,
+        string label = "편집")
     {
         if (!IsPlausiblePtr(fameLayout) || !IsPlausiblePtr(styleSourcePane))
             return 0;
@@ -841,7 +657,7 @@ internal sealed unsafe class NativeFameBridge
         TryReserveSceneNode(fameLayout);
 
         nint pane;
-        fixed (char* text = "[0]")
+        fixed (char* text = label)
         {
             pane = ((delegate* unmanaged[Cdecl]<nint, int, int, int, int, char*, nint>)(moduleBase + (nint)LayoutMakeTextRva))(
                 fameLayout, localX, localY, width, height, text);
@@ -857,7 +673,7 @@ internal sealed unsafe class NativeFameBridge
             TextStyleBlockSize);
 
         SetPanePos(pane, localX, localY);
-        SetPaneText(pane, "[0]");
+        SetPaneText(pane, label);
         SetPaneVisible(pane, true);
         return pane;
     }
@@ -930,6 +746,36 @@ internal sealed unsafe class NativeFameBridge
         Marshal.Copy(block, 0, pane + TextStyleBlockOffset, TextStyleBlockSize);
     }
 
+    public bool TryGetGameWindowHandle(out nint hwnd)
+    {
+        nint fg = GetForegroundWindow();
+        if (fg != 0)
+        {
+            _ = GetWindowThreadProcessId(fg, out uint pid);
+            if (pid == GetCurrentProcessId())
+            {
+                hwnd = fg;
+                return true;
+            }
+        }
+
+        try
+        {
+            nint main = Process.GetCurrentProcess().MainWindowHandle;
+            if (main != 0)
+            {
+                hwnd = main;
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        hwnd = 0;
+        return false;
+    }
+
     public bool TryGetGameCursor(out float x, out float y)
     {
         x = 0;
@@ -979,39 +825,6 @@ internal sealed unsafe class NativeFameBridge
     }
 
     public bool IsLeftMouseDown() => (GetAsyncKeyState(VkLButton) & 0x8000) != 0;
-
-    public bool OpenCalculatorDialog(int initial, int min, int max, long token)
-    {
-        if (!unmanagedAllocated || funcBaseVtable == null || calculatorStateNameAnsi == null || calculatorNumberOutput == null)
-            return false;
-
-        nint manager = ((delegate* unmanaged[Cdecl]<nint>)(moduleBase + (nint)GameStateManagerInstanceRva))();
-        if (!IsPlausiblePtr(manager))
-            return false;
-
-        *calculatorNumberOutput = Math.Clamp(initial, min, max);
-
-        CalculatorArgs args = new()
-        {
-            X = 960,
-            Y = 540,
-            Title = 0,
-            Min = min,
-            Max = max,
-            ValuePtr = calculatorNumberOutput,
-            ViewPrio = CalculatorViewPriority,
-            Padding = 0,
-        };
-
-        StdFunction64 closed = default;
-        closed.Vtable = (nint)funcBaseVtable;
-        closed.Token = token;
-        closed.Impl = (nint)(&closed);
-
-        ((delegate* unmanaged[Cdecl]<nint, byte*, CalculatorArgs*, StdFunction64*, void>)(
-            moduleBase + (nint)PushCalculatorDialogRva))(manager, calculatorStateNameAnsi, &args, &closed);
-        return true;
-    }
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();

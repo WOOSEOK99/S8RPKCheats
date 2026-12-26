@@ -4,6 +4,9 @@ namespace S8FameEditor;
 
 public sealed class FameEditorMod : ScriptMod
 {
+    // Prevent hot-reload from leaving dangling vtable detours in the live process.
+    public override bool CanReload => false;
+
     private NativeFameBridge? bridge;
     private FamePanelController? controller;
     private string? logPath;
