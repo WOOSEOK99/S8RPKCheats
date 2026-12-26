@@ -10,7 +10,8 @@ internal sealed unsafe class FamePanelController
     private const int MaxClickDiagLogs = 8;
     private const int HoverGoldPalette = 14;          // Native gold font color property (matches family-info)
 
-    private const int EditButtonWidth = 56;
+    private const string EditButtonLabel = "[편집]";
+    private const int EditButtonWidth = 68;
     private const int MinEditButtonHeight = 24;
     private const int EditHitPadX = 6;
     private const int EditHitPadY = 4;
@@ -64,7 +65,9 @@ internal sealed unsafe class FamePanelController
     private readonly Action<string> log;
     private readonly FameEditDialog popupDialog;
     private readonly OfficerEditDialogHost officerDialogs;
+    private readonly HoverTooltipWindow tooltip;
     private readonly Dictionary<nint, PanelState> panels = [];
+    private ButtonSlot? activeTooltipOwner;
 
     private readonly object applyLock = new();
     private FameEditResult? pendingFameApply;
@@ -77,6 +80,7 @@ internal sealed unsafe class FamePanelController
         this.log = log;
         popupDialog = new FameEditDialog(log);
         officerDialogs = new OfficerEditDialogHost(log);
+        tooltip = new HoverTooltipWindow(log);
     }
 
     public void OnLayoutOperate(EditorSection section, nint layout)
@@ -161,6 +165,19 @@ internal sealed unsafe class FamePanelController
         foreach (var slot in state.Buttons)
             SetHovered(slot, slot == hoveredSlot);
 
+        if (hoveredSlot != null)
+        {
+            activeTooltipOwner = hoveredSlot;
+            nint ownerHwnd = 0;
+            bridge.TryGetGameWindowHandle(out ownerHwnd);
+            tooltip.Show(GetTooltipText(hoveredSlot.Action), ownerHwnd);
+        }
+        else if (activeTooltipOwner != null && state.Buttons.Contains(activeTooltipOwner))
+        {
+            activeTooltipOwner = null;
+            tooltip.Hide();
+        }
+
         bool wasDown = state.WasLeftDown;
         state.WasLeftDown = down;
 
@@ -207,6 +224,11 @@ internal sealed unsafe class FamePanelController
         if (panels.TryGetValue(layout, out var removed))
         {
             removedDialog = removed.Dialog;
+            if (activeTooltipOwner != null && removed.Buttons.Contains(activeTooltipOwner))
+            {
+                activeTooltipOwner = null;
+                tooltip.Hide();
+            }
             panels.Remove(layout);
         }
 
@@ -242,6 +264,8 @@ internal sealed unsafe class FamePanelController
 
         popupDialog.CloseIfOpen();
         officerDialogs.CloseIfOpen();
+        activeTooltipOwner = null;
+        tooltip.Hide();
 
         foreach (var state in panels.Values)
         {
@@ -261,6 +285,8 @@ internal sealed unsafe class FamePanelController
 
         popupDialog.CloseIfOpen();
         officerDialogs.CloseIfOpen();
+        activeTooltipOwner = null;
+        tooltip.Dispose();
 
         foreach (var state in panels.Values)
         {
@@ -818,14 +844,14 @@ internal sealed unsafe class FamePanelController
         if (styleSource == 0)
             styleSource = header.Pane;
 
-        nint btnPane = bridge.CreateEditButtonPane(state.Layout, btnLocalX, btnLocalY, btnW, btnH, styleSource, "편집");
+        nint btnPane = bridge.CreateEditButtonPane(state.Layout, btnLocalX, btnLocalY, btnW, btnH, styleSource, EditButtonLabel);
         if (btnPane == 0)
             return;
 
         state.Buttons.Add(new ButtonSlot
         {
             Action = ButtonAction.EditFame,
-            Label = "편집",
+            Label = EditButtonLabel,
             Pane = btnPane,
             OriginalStyle = bridge.SaveFontBlock(btnPane),
         });
@@ -873,18 +899,18 @@ internal sealed unsafe class FamePanelController
         int row0LocalY = hasRow0 ? (int)MathF.Round(row0Y - rootY) : bgLocalY;
 
         int btnW = EditButtonWidth;
-        int btnH = MinEditButtonHeight;
+        int btnH = MinEditButtonHeight+8;
         int btnLocalX = (row0LocalY - bgLocalY >= 30) ? bgLocalX + bgW - btnW - 14 : bgLocalX + 14;
         int btnLocalY = (row0LocalY - bgLocalY >= 30) ? bgLocalY + 6 : bgLocalY + 10;
 
-        nint btnPane = bridge.CreateEditButtonPane(state.Layout, btnLocalX, btnLocalY, btnW, btnH, styleSource, "편집");
+        nint btnPane = bridge.CreateEditButtonPane(state.Layout, btnLocalX, btnLocalY, btnW, btnH, styleSource, EditButtonLabel);
         if (btnPane == 0)
             return;
 
         state.Buttons.Add(new ButtonSlot
         {
             Action = ButtonAction.EditParams,
-            Label = "편집",
+            Label = EditButtonLabel,
             Pane = btnPane,
             OriginalStyle = bridge.SaveFontBlock(btnPane),
         });
@@ -990,14 +1016,17 @@ internal sealed unsafe class FamePanelController
             }
         }
 
-        nint btnPane = bridge.CreateEditButtonPane(state.Layout, btnLocalX, btnLocalY, btnW, btnH, styleSource, "편집");
+        btnLocalX -= 10;
+        btnLocalY += 80;
+
+        nint btnPane = bridge.CreateEditButtonPane(state.Layout, btnLocalX, btnLocalY, btnW, btnH, styleSource, EditButtonLabel);
         if (btnPane == 0)
             return;
 
         state.Buttons.Add(new ButtonSlot
         {
             Action = ButtonAction.EditCondition,
-            Label = "편집",
+            Label = EditButtonLabel,
             Pane = btnPane,
             OriginalStyle = bridge.SaveFontBlock(btnPane),
         });
@@ -1035,21 +1064,34 @@ internal sealed unsafe class FamePanelController
         int headerLocalX = (int)MathF.Round(hx - rootX);
         int headerLocalY = (int)MathF.Round(hy - rootY);
 
+        nint styleSource = bridge.TryGetFirstSubLayoutBodyTextPane(state.Section, state.Layout);
+        if (styleSource == 0)
+        {
+            if (state.AttachAttempts < MaxAttachAttempts)
+                return;
+            if (!state.AttachFailureLogged)
+            {
+                state.AttachFailureLogged = true;
+                log($"{sectionLabel} 본문 글자색 칸 탐색 실패로 제목 칸 스타일 대체");
+            }
+            styleSource = headerPane;
+        }
+
         int btnW = EditButtonWidth;
         int btnH = Math.Max(MinEditButtonHeight, hh);
-        int rightEdge = Math.Max(headerLocalX + hw + 130, bgLocalX + bgW - 14);
-        int editX = rightEdge - 122;
-        int aptX = rightEdge - 58;
+        int rightEdge = Math.Max(headerLocalX + hw + 156, bgLocalX + bgW - 14);
+        int editX = rightEdge - 148;
+        int aptX = rightEdge - 68;
 
-        nint editPane = bridge.CreateEditButtonPane(state.Layout, editX, headerLocalY, btnW, btnH, headerPane, "편집");
-        nint aptPane = bridge.CreateEditButtonPane(state.Layout, aptX, headerLocalY, btnW, btnH, headerPane, "소양");
+        nint editPane = bridge.CreateEditButtonPane(state.Layout, editX, headerLocalY, btnW, btnH, styleSource, EditButtonLabel);
+        nint aptPane = bridge.CreateEditButtonPane(state.Layout, aptX, headerLocalY, btnW, btnH, styleSource, EditButtonLabel);
 
         if (editPane != 0)
         {
             state.Buttons.Add(new ButtonSlot
             {
                 Action = primaryAction,
-                Label = "편집",
+                Label = EditButtonLabel,
                 Pane = editPane,
                 OriginalStyle = bridge.SaveFontBlock(editPane),
             });
@@ -1060,14 +1102,14 @@ internal sealed unsafe class FamePanelController
             state.Buttons.Add(new ButtonSlot
             {
                 Action = ButtonAction.EditAptitude,
-                Label = "소양",
+                Label = EditButtonLabel,
                 Pane = aptPane,
                 OriginalStyle = bridge.SaveFontBlock(aptPane),
             });
         }
 
         if (state.Buttons.Count > 0)
-            log($"{sectionLabel} 편집/소양 버튼 연결: bgX={bgLocalX}, bgW={bgW}, header=({headerLocalX},{headerLocalY},{hw}x{hh}), edit=({editX},{headerLocalY}), apt=({aptX},{headerLocalY})");
+            log($"{sectionLabel} [편집] 버튼 2종 연결: bgX={bgLocalX}, bgW={bgW}, header=({headerLocalX},{headerLocalY},{hw}x{hh}), primary=({editX},{headerLocalY}), apt=({aptX},{headerLocalY}), bodyStyle={(styleSource != headerPane)}");
     }
 
     private bool TryGetButtonScreenRect(PanelState state, ButtonSlot slot, out PaneRect rect)
@@ -1095,12 +1137,32 @@ internal sealed unsafe class FamePanelController
         return true;
     }
 
+    private static string GetTooltipText(ButtonAction action) => action switch
+    {
+        ButtonAction.EditFame => "명성 편집 (무명·문명·악명)",
+        ButtonAction.EditParams => "능력수치 편집 (기본 능력·EXP)",
+        ButtonAction.EditCondition => "기타 정보 편집 (공적·충성·전략P·행동력·소지금)",
+        ButtonAction.EditTactics => "전법 편집 (7계통 35종)",
+        ButtonAction.EditSkills => "특기 편집 (4계통 24종)",
+        ButtonAction.EditAptitude => "소양 편집 (전법 7종·특기 4종)",
+        _ => "",
+    };
+
     private void ClearButtonHoverAndPress(PanelState state)
     {
+        bool ownedTooltip = false;
         foreach (var slot in state.Buttons)
         {
+            if (slot == activeTooltipOwner)
+                ownedTooltip = true;
             SetHovered(slot, false);
             slot.Pressed = false;
+        }
+
+        if (ownedTooltip)
+        {
+            activeTooltipOwner = null;
+            tooltip.Hide();
         }
     }
 

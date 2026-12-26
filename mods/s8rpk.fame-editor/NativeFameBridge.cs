@@ -75,6 +75,8 @@ internal sealed unsafe class NativeFameBridge
     private const int PersonDialogFocusOffset = 0x5C8;       // CInfoDetailDlgBase<PersonData>::m_pFocusData
     private const int PersonDialogLastDrawOffset = 0x5D8;    // CInfoDetailDlgBase<PersonData>::m_pLastDrawData
     private const int InfoParamSetLayoutsOffset = 0x1C8;     // InfoParamLayout::m_pSetParamLayouts[5]
+    private const int InfoAbilitySetLayoutsOffset = 0x1A8;   // InfoAbilityLayout::m_pSetAbilityLayout[7]
+    private const int InfoSkillSetLayoutsOffset = 0x1A8;     // InfoSkillLayout::m_pSetSkillLayout[4]
     private const int PersonIdOffset = 0x008;                // PersonData::m_ID
     private const int PersonStatusPtrOffset = 0x010;         // PersonData::m_pStatus
     private const int PersonForcePtrOffset = 0x018;          // PersonData::m_pForce
@@ -752,6 +754,31 @@ internal sealed unsafe class NativeFameBridge
             return 0;
 
         nint pane = panes[0];
+        return IsPlausiblePtr(pane) ? pane : 0;
+    }
+
+    public nint TryGetFirstSubLayoutBodyTextPane(EditorSection section, nint layout)
+    {
+        if (!IsPlausiblePtr(layout))
+            return 0;
+
+        int offset = section switch
+        {
+            EditorSection.Ability => InfoAbilitySetLayoutsOffset,
+            EditorSection.Skill => InfoSkillSetLayoutsOffset,
+            _ => -1,
+        };
+        if (offset < 0)
+            return 0;
+
+        nint sub0 = *(nint*)(layout + offset);
+        if (!IsPlausiblePtr(sub0))
+            return 0;
+
+        if (!TryGetLayoutPanes(sub0, out nint* panes, out int count) || count < 2)
+            return 0;
+
+        nint pane = panes[1]; // InfoSetAbilitiesLayout::LAYER_TEXT_0 / InfoSetSkillsLayout::LAYER_TEXT_0
         return IsPlausiblePtr(pane) ? pane : 0;
     }
 
