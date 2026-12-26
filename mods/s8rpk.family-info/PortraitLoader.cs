@@ -73,6 +73,150 @@ internal sealed class PortraitLoader
         return result;
     }
 
+    // Decodes a loaded portrait G1T into raw 128x128 BGRA8888 pixel bytes (65,536 bytes),
+    // or returns an empty array if missing/unreadable/unsupported format.
+    internal byte[] LoadPortraitBgra128(string gameDirectory, ushort faceId, GameWorld? world = null, ushort officerId = 0)
+    {
+        byte[] g1t = LoadPortrait(gameDirectory, faceId, world, officerId);
+        if (g1t.Length == 0)
+            return [];
+
+        return TryDecodeG1tTo128Bgra(g1t, out byte[] bgra) ? bgra : [];
+    }
+
+    private static bool TryDecodeG1tTo128Bgra(ReadOnlySpan<byte> g1t, out byte[] bgra128)
+    {
+        bgra128 = [];
+        if (!UiArt.IsValidSingleG1T(g1t))
+            return false;
+
+        int tableOffset = BinaryPrimitives.ReadInt32LittleEndian(g1t[12..]);
+        if (tableOffset < 24 || tableOffset + 4 > g1t.Length)
+            return false;
+
+        int relEntry = BinaryPrimitives.ReadInt32LittleEndian(g1t[tableOffset..]);
+        int entry = tableOffset + relEntry;
+        if (entry < 0 || entry + 8 > g1t.Length)
+            return false;
+
+        byte format = g1t[entry + 1];
+        byte dimByte = g1t[entry + 2];
+        int srcW = 1 << (dimByte & 0x0F);
+        int srcH = 1 << ((dimByte >> 4) & 0x0F);
+        if (srcW is < 4 or > 1024 || srcH is < 4 or > 1024)
+            return false;
+
+        int pixelStart;
+        if ((g1t[entry + 7] & 0x10) != 0)
+        {
+            if (entry + 12 > g1t.Length)
+                return false;
+            int extSize = BinaryPrimitives.ReadInt32LittleEndian(g1t[(entry + 8)..]);
+            if (extSize is < 4 or > 128)
+                return false;
+            pixelStart = entry + 8 + extSize;
+        }
+        else
+        {
+            pixelStart = entry + 8;
+        }
+
+        const int dstSize = 128;
+
+        if (format == 0x01) // uncompressed BGRA8888
+        {
+            int required = srcW * srcH * 4;
+            if (pixelStart < 0 || pixelStart + required > g1t.Length)
+                return false;
+
+            ReadOnlySpan<byte> src = g1t.Slice(pixelStart, required);
+            if (srcW == dstSize && srcH == dstSize)
+            {
+                bgra128 = src.ToArray();
+                return true;
+            }
+
+            byte[] outBuf = new byte[dstSize * dstSize * 4];
+            for (int dy = 0; dy < dstSize; dy++)
+            {
+                int sy0 = dy * srcH / dstSize;
+                int sy1 = Math.Max(sy0 + 1, (dy + 1) * srcH / dstSize);
+                if (sy1 > srcH) sy1 = srcH;
+                for (int dx = 0; dx < dstSize; dx++)
+                {
+                    int sx0 = dx * srcW / dstSize;
+                    int sx1 = Math.Max(sx0 + 1, (dx + 1) * srcW / dstSize);
+                    if (sx1 > srcW) sx1 = srcW;
+
+                    int sumB = 0, sumG = 0, sumR = 0, sumA = 0, count = 0;
+                    for (int sy = sy0; sy < sy1; sy++)
+                    {
+                        int row = sy * srcW * 4;
+                        for (int sx = sx0; sx < sx1; sx++)
+                        {
+                            int si = row + sx * 4;
+                            sumB += src[si];
+                            sumG += src[si + 1];
+                            sumR += src[si + 2];
+                            sumA += src[si + 3];
+                            count++;
+                        }
+                    }
+
+                    int di = (dy * dstSize + dx) * 4;
+                    outBuf[di] = (byte)(sumB / count);
+                    outBuf[di + 1] = (byte)(sumG / count);
+                    outBuf[di + 2] = (byte)(sumR / count);
+                    outBuf[di + 3] = (byte)(sumA / count);
+                }
+            }
+
+            bgra128 = outBuf;
+            return true;
+        }
+
+        if (format is 0x06 or 0x5B) // BC1 or BC3
+        {
+            bool isBc3 = format == 0x5B;
+            int blockBytes = isBc3 ? 16 : 8;
+            int blocksPerRow = srcW / 4;
+            int blocksPerCol = srcH / 4;
+            int required = blocksPerRow * blocksPerCol * blockBytes;
+            if (pixelStart < 0 || pixelStart + required > g1t.Length)
+                return false;
+
+            const byte backR = 0x18, backG = 0x1F, backB = 0x2C;
+            ReadOnlySpan<byte> blocks = g1t.Slice(pixelStart, required);
+            byte[] outBuf = new byte[dstSize * dstSize * 4];
+            Span<int> rgba = stackalloc int[4];
+
+            for (int dy = 0; dy < dstSize; dy++)
+            {
+                int sy = Math.Clamp(dy * srcH / dstSize, 0, srcH - 1);
+                int blockRowOffset = (sy >> 2) * blocksPerRow;
+                int inBlockY = sy & 3;
+                for (int dx = 0; dx < dstSize; dx++)
+                {
+                    int sx = Math.Clamp(dx * srcW / dstSize, 0, srcW - 1);
+                    int blockIdx = blockRowOffset + (sx >> 2);
+                    int texelIdx = (inBlockY << 2) | (sx & 3);
+                    DecodeBcTexel(blocks.Slice(blockIdx * blockBytes, blockBytes), isBc3, texelIdx, rgba);
+                    int a = rgba[3];
+                    int invA = 255 - a;
+                    byte outR = (byte)((rgba[0] * a + backR * invA) / 255);
+                    byte outG = (byte)((rgba[1] * a + backG * invA) / 255);
+                    byte outB = (byte)((rgba[2] * a + backB * invA) / 255);
+                    UiArt.SetPixel(outBuf, dstSize, dx, dy, outR, outG, outB, 255);
+                }
+            }
+
+            bgra128 = outBuf;
+            return true;
+        }
+
+        return false;
+    }
+
     private static ushort ResolveFaceId(ushort faceId, GameWorld? world, ushort officerId)
     {
         if (faceId != 0 && faceId != 0xFFFF)

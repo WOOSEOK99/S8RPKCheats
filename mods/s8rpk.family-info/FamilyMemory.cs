@@ -33,7 +33,8 @@ internal sealed class FamilyMemory(GameWorld world)
         ushort HeroId, int Index, ushort NewId, ulong NewAddress, byte[] ExpectedTable);
     internal sealed record OfficerFamily(ulong Session, Person Target, bool IsProtagonist,
         Person? Father, Person? Mother, Person[] Siblings, Person[] Spouses, bool SpousesVerified,
-        string SpouseError, Person[] Children, Slot[]? Slots, string SlotError);
+        string SpouseError, Person[] Children, Slot[]? Slots, string SlotError,
+        IReadOnlyDictionary<ulong, Person> RelatedParents);
 
     static ulong U64(ReadOnlySpan<byte> b, int at) => BinaryPrimitives.ReadUInt64LittleEndian(b[at..]);
     static ushort U16(ReadOnlySpan<byte> b, int at) => BinaryPrimitives.ReadUInt16LittleEndian(b[at..]);
@@ -284,12 +285,30 @@ internal sealed class FamilyMemory(GameWorld world)
                 Read<ushort>(Ptr(root + 0xE0, session) + 8, session) == officerId,
                 "조회 중 주인공이 변경됨");
 
+        var relatedParents = new Dictionary<ulong, Person>
+        {
+            [target.Address] = target
+        };
+        if (father is not null) relatedParents[father.Address] = father;
+        if (mother is not null) relatedParents[mother.Address] = mother;
+        foreach (var sp in spouses) relatedParents[sp.Address] = sp;
+        foreach (var ch in children)
+        {
+            if (ch.Father != 0 && people.TryGetValue(ch.Father, out var cf))
+                relatedParents[cf.Address] = cf;
+            if (ch.Mother != 0 && people.TryGetValue(ch.Mother, out var cm))
+                relatedParents[cm.Address] = cm;
+        }
+
         return new OfficerFamily(session, target, isProtagonist, father, mother, siblings,
-            spouses, spousesVerified, spouseError, children, slots, slotError);
+            spouses, spousesVerified, spouseError, children, slots, slotError, relatedParents);
     }
     internal static Person[] ChildrenOf(Snapshot s, Person spouse) => s.Children.Where(p =>
         (p.Father == s.Hero.Address && p.Mother == spouse.Address) ||
         (p.Mother == s.Hero.Address && p.Father == spouse.Address)).ToArray();
+    internal static Person[] ChildrenOf(Person parent, Person spouse, Person[] allChildren) => allChildren.Where(p =>
+        (p.Father == parent.Address && p.Mother == spouse.Address) ||
+        (p.Mother == parent.Address && p.Father == spouse.Address)).ToArray();
     static byte[] TableBytes(Slot[] slots) => slots.SelectMany(x => x.Raw).ToArray();
     internal static SwapRequest PrepareSwap(Snapshot s, int index, Person spouse)
     {
