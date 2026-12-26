@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using S8.Scripting;
 using static S8FamilyInfo.FamilyMemory;
 using static S8FamilyInfo.FamilyScreen;
@@ -10,6 +11,14 @@ public sealed class FamilyMod : ScriptMod
     private const int InitialAttachDelayMs = 60;
     private const int RetryAttachDelayMs = 80;
     private const int MaxAutoAttachRetries = 8;
+
+    private const int SpousePagesGoldPalette = 14;
+    private const int DetailsBtnFamily = 0;
+    private const int DetailsBtnSlots = 1;
+    private const int DetailsBtnX = 940;
+    private const int DetailsBtnY = 812;
+    private const int DetailsBtnWidth = 220;
+    private const int DetailsBtnGap = 20;
 
     private UiScene? scene;
     private DialogComponent? form;
@@ -38,12 +47,67 @@ public sealed class FamilyMod : ScriptMod
     private bool awaitingAutoAttach;
     private int autoAttachRetries;
 
+    private bool detailsTabRegistered;
+    private bool spousePagesEnabled;
+    private ushort detailsNoticeOfficerId;
+    private string detailsNotice = "";
+
     protected override void OnLoad()
     {
         // Preserves the existing MenuSurface.Function entry point (no conflict with Pungun or other mods).
         AddMenu(MenuSurface.Function, "가족정보 및 임신 슬롯", Open);
         World.SessionEnded += OnSessionEnded;
         World.ProtagonistChanged += OnProtagonistChanged;
+        try
+        {
+            RegisterOfficerDetailsIntegration();
+        }
+        catch (Exception e)
+        {
+            Log($"무장정보 탭 연동 초기화 실패 (기능 메뉴는 유지됨): {e.Message}");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RegisterOfficerDetailsIntegration()
+    {
+        try
+        {
+            OfficerDetailsTab.SetSpousePages(true, SpousePagesGoldPalette);
+            spousePagesEnabled = true;
+        }
+        catch (Exception e)
+        {
+            Log($"관계 탭 배우자 페이지 전환 활성화 실패: {e.Message}");
+        }
+
+        try
+        {
+            OfficerDetailsTab.Register("가족정보");
+            detailsTabRegistered = true;
+        }
+        catch (Exception e)
+        {
+            Log($"무장정보 가족정보 탭 등록 실패 (기능 메뉴는 유지됨): {e.Message}");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void UnregisterOfficerDetailsIntegration()
+    {
+        if (detailsTabRegistered)
+        {
+            detailsTabRegistered = false;
+            try { OfficerDetailsTab.Unregister(); }
+            catch (Exception e) { Log($"무장정보 가족정보 탭 해제 실패: {e.Message}"); }
+        }
+
+        if (spousePagesEnabled)
+        {
+            spousePagesEnabled = false;
+            try { OfficerDetailsTab.SetSpousePages(false); }
+            catch (Exception e) { Log($"관계 탭 배우자 페이지 전환 해제 실패: {e.Message}"); }
+        }
     }
 
     private void OnSessionEnded(ulong sessionId) => InvalidateSessionState();
@@ -56,6 +120,8 @@ public sealed class FamilyMod : ScriptMod
         infoByAddress.Clear();
         infoById.Clear();
         portraits.Clear();
+        detailsNoticeOfficerId = 0;
+        detailsNotice = "";
         if (form != null && !closing)
         {
             closing = true;
@@ -64,7 +130,9 @@ public sealed class FamilyMod : ScriptMod
         }
     }
 
-    private void Open()
+    private void Open() => OpenScreen(focusSlots: false, fromDetailsTab: false);
+
+    private void OpenScreen(bool focusSlots, bool fromDetailsTab, ushort sourceOfficerId = 0)
     {
         if (scene != null)
             return;
@@ -79,6 +147,22 @@ public sealed class FamilyMod : ScriptMod
         autoAttachRetries = 0;
 
         Refresh();
+
+        if (focusSlots && snapshot is { Slots: { Length: 3 } slots } s)
+        {
+            int offSlotIdx = Array.FindIndex(s.Spouses, sp => !slots.Any(sl => sl.SpouseId == sp.Id));
+            if (offSlotIdx >= 0)
+            {
+                selectedSpouseIndex = offSlotIdx;
+                spousePage = offSlotIdx / SpousesPerPage;
+                SetStatus($"임신 슬롯 관리: 슬롯 밖 배우자 '{OfficerName(s.Spouses[offSlotIdx].Id)}' 선택됨 · 교체할 비임신 슬롯(1~3)을 누르십시오.",
+                    StatusNeutral);
+            }
+            else if (s.Spouses.Length > 0)
+            {
+                SetStatus("임신 슬롯 관리: 모든 배우자가 슬롯에 등록되어 있습니다.", StatusNeutral);
+            }
+        }
 
         scene = new UiScene();
         try
@@ -120,16 +204,45 @@ public sealed class FamilyMod : ScriptMod
         }
         catch (Exception e)
         {
-            Log($"화면 열기 실패: {e.Message}");
             Cleanup();
-            throw;
+            if (!fromDetailsTab)
+            {
+                Log($"화면 열기 실패: {e.Message}");
+                throw;
+            }
+
+            if (e is EngineCallException { Status: ConnectionStatus.StaleSession })
+            {
+                Log($"무장정보 탭에서 화면 열기 보류 (1.2.65 UI 세션 미동기화): {e.Message}");
+                SetDetailsNotice(sourceOfficerId, "기능 메뉴(톱니→기능)를 1회 연 뒤 다시 누르거나 기능 메뉴에서 여십시오.");
+            }
+            else
+            {
+                Log($"무장정보 탭에서 화면 열기 실패: {e.Message}");
+                SetDetailsNotice(sourceOfficerId, "상세 화면을 열 수 없습니다. 기능→가족정보 및 임신 슬롯을 이용하십시오.");
+            }
         }
     }
 
     protected override void OnEvent(ScriptEvent kind, int owner, int value)
     {
-        if (kind != ScriptEvent.CityHoldElapsed || !awaitingAutoAttach ||
-            form == null || canvas != null || closing || rosterScene != null)
+        switch (kind)
+        {
+            case ScriptEvent.OfficerDetailsRequested:
+                HandleOfficerDetailsRequested((ushort)value);
+                return;
+            case ScriptEvent.OfficerDetailsClicked:
+                HandleOfficerDetailsClicked(owner, (ushort)value);
+                return;
+            case ScriptEvent.CityHoldElapsed:
+                HandleCityHoldElapsed();
+                return;
+        }
+    }
+
+    private void HandleCityHoldElapsed()
+    {
+        if (!awaitingAutoAttach || form == null || canvas != null || closing || rosterScene != null)
             return;
 
         if (snapshot is not null && World.SessionId != snapshot.Session)
@@ -898,8 +1011,282 @@ public sealed class FamilyMod : ScriptMod
 
     protected override void OnUiClosed() => Cleanup();
 
+    private void HandleOfficerDetailsRequested(ushort officerId)
+    {
+        string notice = detailsNoticeOfficerId == officerId ? detailsNotice : "";
+        detailsNoticeOfficerId = 0;
+        detailsNotice = "";
+
+        if (World.SessionId == 0)
+        {
+            OfficerDetailsTab.Show("가족 현황\n세이브 진행 중에만 조회 가능", "배우자\n-", "부모 · 형제\n-", "자녀\n-", "");
+            ShowDetailsButtons(canOpenDetails: false, canManageSlots: false);
+            return;
+        }
+
+        OfficerFamily family;
+        try
+        {
+            family = new FamilyMemory(World).CaptureOfficerFamily(officerId);
+        }
+        catch (Exception e)
+        {
+            string partialSpouse = "미확인";
+            try { partialSpouse = $"{World.Officer(officerId).RelationCount(OfficerRelation.Spouse)}명"; }
+            catch { }
+            string fifth = notice.Length > 0
+                ? $"안내\n{TrimDetails(notice, 36)}"
+                : $"조회 상태\n{TrimDetails(e.Message, 32)}";
+            OfficerDetailsTab.Show(
+                $"가족 현황\n배우자 {partialSpouse} · 상세 확인 불가",
+                $"배우자 ({partialSpouse})\n상세 조회 실패",
+                "부모 · 형제\n확인 불가",
+                "자녀\n확인 불가",
+                fifth);
+            ShowDetailsButtons(canOpenDetails: false, canManageSlots: false);
+            return;
+        }
+
+        var nameCache = new Dictionary<ushort, string>();
+        string ResolveDetailsName(ushort id)
+        {
+            if (id == 0)
+                return "-";
+            if (nameCache.TryGetValue(id, out var cached))
+                return cached;
+            string name = $"ID {id}";
+            try
+            {
+                var raw = World.TryGetOfficer(id)?.GetComponent<OfficerComponent>()?.Name;
+                if (!string.IsNullOrWhiteSpace(raw))
+                    name = SanitizeDetailsText(raw);
+            }
+            catch { }
+            nameCache[id] = name;
+            return name;
+        }
+
+        ushort? currentYear = null;
+        try { currentYear = World.Date?.Year; } catch { }
+
+        string spouseCountText;
+        string spouseBody;
+        if (family.SpousesVerified)
+        {
+            spouseCountText = $"{family.Spouses.Length}명";
+            string[] spouseNames = family.Spouses.Select(sp => ResolveDetailsName(sp.Id)).ToArray();
+            spouseBody = spouseNames.Length == 0 ? "없음" : FormatNameLines(spouseNames, maxLineChars: 13, maxLines: 5);
+        }
+        else
+        {
+            int? relCount = null;
+            try { relCount = World.Officer(officerId).RelationCount(OfficerRelation.Spouse); }
+            catch { }
+            if (relCount == 0)
+            {
+                spouseCountText = "0명";
+                spouseBody = "없음";
+            }
+            else if (relCount is > 0)
+            {
+                spouseCountText = $"{relCount.Value}명";
+                spouseBody = "목록 확인 불가";
+            }
+            else
+            {
+                spouseCountText = "미확인";
+                spouseBody = "확인 불가";
+            }
+        }
+
+        string fatherText = family.Father is { } f ? TrimDetails(ResolveDetailsName(f.Id), 4) : "-";
+        string motherText = family.Mother is { } m ? TrimDetails(ResolveDetailsName(m.Id), 4) : "-";
+        string siblingLine;
+        if (family.Siblings.Length == 0)
+        {
+            siblingLine = "형제자매: 없음";
+        }
+        else
+        {
+            string[] siblingNames = family.Siblings.Select(sb => ResolveDetailsName(sb.Id)).ToArray();
+            string prefix = $"형제({family.Siblings.Length}): ";
+            siblingLine = prefix + FormatInlineSummary(siblingNames, Math.Max(4, 12 - prefix.Length));
+        }
+
+        string[] childNames = family.Children.Select(ch =>
+        {
+            string resolved = ResolveDetailsName(ch.Id);
+            if (resolved.StartsWith("ID ", StringComparison.Ordinal) &&
+                currentYear.HasValue && ch.Appearance > currentYear.Value)
+                return $"ID{ch.Id}({ch.Appearance}년)";
+            return resolved;
+        }).ToArray();
+        string childBody = childNames.Length == 0 ? "없음" : FormatNameLines(childNames, maxLineChars: 27, maxLines: 2);
+
+        string firstSection =
+            $"가족 현황\n배우자 {spouseCountText} · 자녀 {family.Children.Length}명\n{(family.IsProtagonist ? "주인공 · 관리 가능" : "일반 무장 · 조회 전용")}";
+        string secondSection = $"배우자 ({spouseCountText})\n{spouseBody}";
+        string thirdSection = $"부모 · 형제\n부: {fatherText} · 모: {motherText}\n{siblingLine}";
+        string fourthSection = $"자녀 ({family.Children.Length}명)\n{childBody}";
+        string fifthSection;
+        if (notice.Length > 0)
+        {
+            fifthSection = $"안내\n{TrimDetails(notice, 36)}";
+        }
+        else if (family.IsProtagonist)
+        {
+            if (family.Slots is { Length: 3 } slots)
+            {
+                var parts = new string[slots.Length];
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    var sl = slots[i];
+                    if (sl.SpouseId == 0)
+                    {
+                        parts[i] = $"{i + 1}:빈칸";
+                        continue;
+                    }
+                    string spName = TrimDetails(ResolveDetailsName(sl.SpouseId), 4);
+                    string state = sl.Flag == 1 && sl.Months is >= 1 and <= 12
+                        ? $"임신{sl.Months}월"
+                        : sl.State == "비임신" ? sl.Chance : sl.State;
+                    parts[i] = $"{i + 1}:{spName}({state})";
+                }
+                fifthSection = $"임신 슬롯 현황\n{string.Join(" · ", parts)}";
+            }
+            else
+            {
+                fifthSection = $"임신 슬롯 현황\n확인 불가 ({TrimDetails(family.SlotError, 22)})";
+            }
+        }
+        else
+        {
+            fifthSection = "임신 슬롯 현황\n주인공 전용 항목 (일반 무장은 미표시)";
+        }
+
+        OfficerDetailsTab.Show(firstSection, secondSection, thirdSection, fourthSection, fifthSection);
+
+        bool canOpenDetails = family.IsProtagonist && rosterScene == null;
+        bool canManageSlots = canOpenDetails && family.Slots is { Length: 3 };
+        ShowDetailsButtons(canOpenDetails, canManageSlots);
+    }
+
+    private void HandleOfficerDetailsClicked(int slot, ushort officerId)
+    {
+        if (slot != DetailsBtnFamily && slot != DetailsBtnSlots)
+            return;
+        if (scene != null || rosterScene != null)
+            return;
+        if (World.SessionId == 0)
+        {
+            SetDetailsNotice(officerId, "세이브를 불러온 뒤 이용하십시오.");
+            return;
+        }
+
+        bool isHero = false;
+        try { isHero = World.Protagonist?.GetComponent<OfficerComponent>()?.Id == officerId; }
+        catch { isHero = false; }
+        if (!isHero)
+        {
+            SetDetailsNotice(officerId, "주인공 무장 정보에서만 열 수 있습니다.");
+            return;
+        }
+
+        OpenScreen(focusSlots: slot == DetailsBtnSlots, fromDetailsTab: true, sourceOfficerId: officerId);
+    }
+
+    private void ShowDetailsButtons(bool canOpenDetails, bool canManageSlots)
+    {
+        try
+        {
+            OfficerDetailsTab.ShowButton(DetailsBtnFamily, "가족 상세정보",
+                DetailsBtnX, DetailsBtnY, DetailsBtnWidth, canOpenDetails);
+            OfficerDetailsTab.ShowButton(DetailsBtnSlots, "임신 슬롯 관리",
+                DetailsBtnX + DetailsBtnWidth + DetailsBtnGap, DetailsBtnY, DetailsBtnWidth, canManageSlots);
+        }
+        catch (Exception e)
+        {
+            Log($"무장정보 탭 버튼 표시 실패: {e.Message}");
+        }
+    }
+
+    private void SetDetailsNotice(ushort officerId, string message)
+    {
+        detailsNoticeOfficerId = officerId;
+        detailsNotice = SanitizeDetailsText(message);
+    }
+
+    private static string SanitizeDetailsText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+        return text.Replace('\0', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+    }
+
+    private static string TrimDetails(string text, int maxChars)
+    {
+        string clean = SanitizeDetailsText(text);
+        if (clean.Length <= maxChars)
+            return clean;
+        return maxChars <= 1 ? clean[..Math.Max(0, maxChars)] : clean[..(maxChars - 1)] + "…";
+    }
+
+    private static string FormatInlineSummary(string[] names, int maxChars)
+    {
+        if (names.Length == 0)
+            return "없음";
+        var shown = new List<string>(names.Length);
+        int length = 0;
+        for (int i = 0; i < names.Length; i++)
+        {
+            string name = SanitizeDetailsText(names[i]);
+            int added = (shown.Count > 0 ? 2 : 0) + name.Length;
+            if (shown.Count > 0 && length + added > maxChars)
+                return $"{string.Join(", ", shown)} 외 {names.Length - shown.Count}명";
+            shown.Add(name);
+            length += added;
+        }
+        return string.Join(", ", shown);
+    }
+
+    private static string FormatNameLines(string[] names, int maxLineChars, int maxLines)
+    {
+        if (names.Length == 0 || maxLines <= 0)
+            return "없음";
+
+        var lines = new List<string>(maxLines);
+        int idx = 0;
+        while (idx < names.Length && lines.Count < maxLines)
+        {
+            bool lastLine = lines.Count == maxLines - 1;
+            var lineItems = new List<string>();
+            int lineLen = 0;
+            while (idx < names.Length)
+            {
+                string name = SanitizeDetailsText(names[idx]);
+                int added = (lineItems.Count > 0 ? 2 : 0) + name.Length;
+                int reserve = lastLine && idx + 1 < names.Length ? 6 : 0;
+                if (lineItems.Count > 0 && lineLen + added + reserve > maxLineChars)
+                    break;
+                lineItems.Add(name);
+                lineLen += added;
+                idx++;
+                if (lastLine && idx < names.Length && lineLen + 6 > maxLineChars)
+                    break;
+            }
+            lines.Add(string.Join(", ", lineItems));
+        }
+
+        if (idx < names.Length && lines.Count > 0)
+            lines[^1] += $" 외 {names.Length - idx}명";
+        return string.Join("\n", lines);
+    }
+
     protected override void OnDisabled()
     {
+        try { UnregisterOfficerDetailsIntegration(); } catch { }
+        detailsNoticeOfficerId = 0;
+        detailsNotice = "";
         if (form != null && !closing)
         {
             closing = true;
@@ -913,6 +1300,9 @@ public sealed class FamilyMod : ScriptMod
     {
         World.SessionEnded -= OnSessionEnded;
         World.ProtagonistChanged -= OnProtagonistChanged;
+        try { UnregisterOfficerDetailsIntegration(); } catch { }
+        detailsNoticeOfficerId = 0;
+        detailsNotice = "";
         if (form != null && !closing)
         {
             closing = true;

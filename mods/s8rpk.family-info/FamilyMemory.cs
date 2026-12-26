@@ -31,6 +31,9 @@ internal sealed class FamilyMemory(GameWorld world)
         Person Hero, Person[] Spouses, Person[] Children, Slot[]? Slots, string SlotError);
     internal sealed record SwapRequest(ulong Session, ulong Root, ulong Roster, ulong Relations,
         ushort HeroId, int Index, ushort NewId, ulong NewAddress, byte[] ExpectedTable);
+    internal sealed record OfficerFamily(ulong Session, Person Target, bool IsProtagonist,
+        Person? Father, Person? Mother, Person[] Siblings, Person[] Spouses, bool SpousesVerified,
+        string SpouseError, Person[] Children, Slot[]? Slots, string SlotError);
 
     static ulong U64(ReadOnlySpan<byte> b, int at) => BinaryPrimitives.ReadUInt64LittleEndian(b[at..]);
     static ushort U16(ReadOnlySpan<byte> b, int at) => BinaryPrimitives.ReadUInt16LittleEndian(b[at..]);
@@ -212,6 +215,77 @@ internal sealed class FamilyMemory(GameWorld world)
             Read<ushort>(Ptr(root + 0xE0, session) + 8, session) == heroId,
             "조회 중 판 또는 주인공이 변경됨");
         return new Snapshot(session, root, roster, rel, hero, spouses, children, slots, slotError);
+    }
+    internal OfficerFamily CaptureOfficerFamily(ushort officerId)
+    {
+        Require(officerId != 0, "대상 무장 ID 오류");
+        ulong session = world.SessionId;
+        Require(session != 0, "세이브를 불러오십시오");
+        ulong module = (ulong)GameCode.ModuleBase.ToInt64();
+        Require(module > 0x10000, "게임 모듈 확인 실패");
+        VerifyBuild(module, session);
+        ulong root = Ptr(module + RootRva, session);
+        ulong roster = ResolveRoster(module, session);
+        var people = ReadRoster(roster, session);
+        var targets = people.Values.Where(p => p.Id == officerId).ToArray();
+        Require(targets.Length == 1, "대상 무장 마스터 레코드 검증 실패");
+        var target = targets[0];
+
+        bool isProtagonist = false;
+        try
+        {
+            ushort? playerId = world.Protagonist?.GetComponent<OfficerComponent>()?.Id;
+            if (playerId == officerId)
+            {
+                ulong liveHero = Ptr(root + 0xE0, session);
+                isProtagonist = Read<ushort>(liveHero + 8, session) == officerId;
+            }
+        }
+        catch { isProtagonist = false; }
+
+        Person? father = target.Father != 0 && people.TryGetValue(target.Father, out var f) && f.Address != target.Address
+            ? f : null;
+        Person? mother = target.Mother != 0 && people.TryGetValue(target.Mother, out var m) && m.Address != target.Address
+            ? m : null;
+        var siblings = people.Values.Where(p => p.Address != target.Address &&
+            ((target.Father != 0 && p.Father == target.Father) ||
+             (target.Mother != 0 && p.Mother == target.Mother)) &&
+            p.Birth != 0 && p.Appearance >= p.Birth && p.Death >= p.Birth)
+            .OrderBy(p => p.Id).ToArray();
+
+        Person[] spouses = [];
+        bool spousesVerified = false;
+        string spouseError = "";
+        try
+        {
+            var (_, raw) = ResolveRelations(root, roster, session);
+            spouses = FindSpouses(raw, target, people);
+            spousesVerified = true;
+        }
+        catch (Exception e) { spouseError = e.Message; }
+
+        var children = people.Values.Where(p => p.Address != target.Address &&
+            (p.Father == target.Address || p.Mother == target.Address) &&
+            p.Birth != 0 && p.Appearance >= p.Birth && p.Death >= p.Birth)
+            .OrderBy(p => p.Id).ToArray();
+
+        Slot[]? slots = null;
+        string slotError = "";
+        if (isProtagonist)
+        {
+            try { slots = ReadSlots(root, session, people); }
+            catch (Exception e) { slotError = e.Message; }
+        }
+
+        Require(world.SessionId == session && Ptr(module + RootRva, session) == root &&
+            ResolveRoster(module, session) == roster, "조회 중 판이 변경됨");
+        if (isProtagonist)
+            Require(world.Protagonist?.GetComponent<OfficerComponent>()?.Id == officerId &&
+                Read<ushort>(Ptr(root + 0xE0, session) + 8, session) == officerId,
+                "조회 중 주인공이 변경됨");
+
+        return new OfficerFamily(session, target, isProtagonist, father, mother, siblings,
+            spouses, spousesVerified, spouseError, children, slots, slotError);
     }
     internal static Person[] ChildrenOf(Snapshot s, Person spouse) => s.Children.Where(p =>
         (p.Father == s.Hero.Address && p.Mother == spouse.Address) ||
