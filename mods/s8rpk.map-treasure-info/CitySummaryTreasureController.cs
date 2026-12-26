@@ -24,11 +24,16 @@ internal sealed unsafe class CitySummaryTreasureController(
     private sealed class ResizedPaneEntry
     {
         public required nint Pane { get; init; }
+        public required int OrigW { get; init; }
         public required int OrigH { get; init; }
+        public required float OrigScaleX { get; init; }
+        public required float OrigScaleY { get; init; }
         public required float OrigX { get; init; }
         public required float OrigY { get; init; }
         public required bool HasOrigPos { get; init; }
-        public required bool ResizedHeight { get; init; }
+        public required bool UseSetPos { get; init; }
+        public required bool ResizedSize { get; init; }
+        public required bool ScaledY { get; init; }
         public required bool ShiftedY { get; init; }
     }
 
@@ -36,6 +41,7 @@ internal sealed unsafe class CitySummaryTreasureController(
     {
         public required nint Layout { get; init; }
         public nint WindowChild { get; set; }
+        public int OriginalWindowWidth { get; set; }
         public int OriginalWindowHeight { get; set; }
         public bool WindowExpanded { get; set; }
         public List<ResizedPaneEntry> ResizedPanes { get; } = [];
@@ -143,8 +149,9 @@ internal sealed unsafe class CitySummaryTreasureController(
                     continue;
 
                 state.WindowChild = child;
-                bridge.GetControlViewSize(child, out _, out int viewH);
-                state.OriginalWindowHeight = viewH > 0 ? viewH : 830;
+                bridge.GetControlViewSize(child, out int viewW, out int viewH);
+                state.OriginalWindowWidth = viewW >= 200 ? viewW : 304;
+                state.OriginalWindowHeight = viewH >= 600 ? viewH : 830;
                 break;
             }
         }
@@ -152,12 +159,20 @@ internal sealed unsafe class CitySummaryTreasureController(
         if (state.WindowChild == 0 || state.WindowExpanded)
             return;
 
+        int origW = state.OriginalWindowWidth > 0 ? state.OriginalWindowWidth : 304;
         int origH = state.OriginalWindowHeight > 0 ? state.OriginalWindowHeight : 830;
         int deltaH = TargetWindowHeight - origH;
         var paneLogs = new List<string>();
+        bool isShrunkInstance = false;
 
         if (deltaH > 0 && bridge.TryGetLayoutPanes(state.WindowChild, out nint* childPanes, out int childCount))
         {
+            if (childCount > 0 && NativeMapTreasureBridge.IsPlausiblePtr(childPanes[0]))
+            {
+                bridge.GetPaneSize(childPanes[0], out int rootW, out int rootH);
+                isShrunkInstance = rootW <= 160 && rootH <= 160;
+            }
+
             for (int i = 0; i < childCount; i++)
             {
                 nint pane = childPanes[i];
@@ -167,51 +182,87 @@ internal sealed unsafe class CitySummaryTreasureController(
                 string name = bridge.ReadPaneName(pane);
                 byte type = bridge.GetPaneType(pane);
                 byte center = bridge.GetPaneCenter(pane);
+                bool useSetPos = ((center >> 4) & 0x0F) == 1;
                 bridge.GetPaneSize(pane, out int pw, out int ph);
+                bridge.GetPaneScale(pane, out float sx, out float sy);
+                bridge.GetPaneWorldScale(pane, out float wsx, out float wsy);
                 bool hasPos = bridge.TryGetPaneLocalPos(pane, out float px, out float py);
 
+                int afterW = pw;
                 int afterH = ph;
+                float afterSX = sx;
+                float afterSY = sy;
                 float afterY = py;
-                bool resized = false;
-                bool shifted = false;
+                bool resizedSize = false;
+                bool scaledY = false;
+                bool shiftedY = false;
+                int restoreW = pw;
+                int restoreH = ph;
 
-                if (ph >= origH - 64 && ph <= origH + 64)
+                if (!isShrunkInstance)
                 {
-                    bridge.SetPaneHeight(pane, ph + deltaH, setPos: true);
-                    bridge.GetPaneSize(pane, out _, out afterH);
+                    if (ph >= origH - 64 && ph <= origH + 64)
+                    {
+                        bridge.SetPaneSize(pane, pw, ph + deltaH, setPos: useSetPos);
+                        bridge.GetPaneSize(pane, out afterW, out afterH);
+                        if (hasPos)
+                            bridge.TryGetPaneLocalPos(pane, out _, out afterY);
+                        resizedSize = true;
+                    }
+                    else if (ph > 0 && ph < origH - 64 && sy > 1.05f)
+                    {
+                        float targetSY = sy * ((float)TargetWindowHeight / origH);
+                        bridge.SetPaneScale(pane, sx, targetSY);
+                        bridge.GetPaneScale(pane, out afterSX, out afterSY);
+                        if (hasPos)
+                            bridge.TryGetPaneLocalPos(pane, out _, out afterY);
+                        scaledY = true;
+                    }
+                    else if (ph > 0 && ph < 100 && hasPos && py >= origH - 120)
+                    {
+                        bridge.SetPanePos(pane, px, py + deltaH);
+                        bridge.TryGetPaneLocalPos(pane, out _, out afterY);
+                        shiftedY = true;
+                    }
+                }
+                else if (pw <= 160 && ph <= 160)
+                {
+                    restoreW = origW;
+                    restoreH = origH;
+                    bridge.SetPaneSize(pane, origW, TargetWindowHeight, setPos: useSetPos);
+                    bridge.GetPaneSize(pane, out afterW, out afterH);
                     if (hasPos)
                         bridge.TryGetPaneLocalPos(pane, out _, out afterY);
-                    resized = true;
-                }
-                else if (ph > 0 && ph < 100 && hasPos && py >= origH - 120)
-                {
-                    bridge.SetPanePos(pane, px, py + deltaH);
-                    bridge.TryGetPaneLocalPos(pane, out _, out afterY);
-                    shifted = true;
+                    resizedSize = true;
                 }
 
-                if (resized || shifted)
+                if (resizedSize || scaledY || shiftedY)
                 {
                     state.ResizedPanes.Add(new ResizedPaneEntry
                     {
                         Pane = pane,
-                        OrigH = ph,
+                        OrigW = restoreW,
+                        OrigH = restoreH,
+                        OrigScaleX = sx,
+                        OrigScaleY = sy,
                         OrigX = px,
                         OrigY = py,
                         HasOrigPos = hasPos,
-                        ResizedHeight = resized,
-                        ShiftedY = shifted,
+                        UseSetPos = useSetPos,
+                        ResizedSize = resizedSize,
+                        ScaledY = scaledY,
+                        ShiftedY = shiftedY,
                     });
                 }
 
-                paneLogs.Add($"{i}:{name}(t={type},c={center}) {pw}x{ph}->{afterH} y={py:F0}->{afterY:F0}");
+                paneLogs.Add($"{i}:{name}(t={type},c={center}) sz={pw}x{ph}->{afterW}x{afterH} sc=({sx:F2},{sy:F2})->({afterSX:F2},{afterSY:F2}) wsc=({wsx:F2},{wsy:F2}) y={py:F0}->{afterY:F0}");
             }
 
             bridge.SetControlViewHeight(state.WindowChild, TargetWindowHeight);
         }
 
         state.WindowExpanded = true;
-        log($"WindowInfoLayout 확장 적용(no-scaler): origH={origH}, targetH={TargetWindowHeight}, delta={deltaH}, resized={state.ResizedPanes.Count}, panes=[{string.Join("; ", paneLogs)}]");
+        log($"WindowInfoLayout 확장 적용(no-scaler, shrunk={isShrunkInstance}): orig={origW}x{origH}, targetH={TargetWindowHeight}, delta={deltaH}, modified={state.ResizedPanes.Count}, panes=[{string.Join("; ", paneLogs)}]");
     }
 
     private void RestoreWindowHeight(SummaryState state)
@@ -225,8 +276,10 @@ internal sealed unsafe class CitySummaryTreasureController(
         {
             foreach (var entry in state.ResizedPanes)
             {
-                if (entry.ResizedHeight)
-                    bridge.SetPaneHeight(entry.Pane, entry.OrigH, setPos: true);
+                if (entry.ResizedSize)
+                    bridge.SetPaneSize(entry.Pane, entry.OrigW, entry.OrigH, setPos: entry.UseSetPos);
+                if (entry.ScaledY)
+                    bridge.SetPaneScale(entry.Pane, entry.OrigScaleX, entry.OrigScaleY);
                 if (entry.ShiftedY && entry.HasOrigPos)
                     bridge.SetPanePos(entry.Pane, entry.OrigX, entry.OrigY);
             }

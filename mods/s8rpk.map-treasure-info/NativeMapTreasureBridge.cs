@@ -127,6 +127,8 @@ internal sealed unsafe class NativeMapTreasureBridge
     private const ulong PaneGetPosAbsRva = 0x01D12120;
     private const ulong PaneSetPosRva = 0x01D12640;
     private const ulong PaneSetHRva = 0x01D12580;
+    private const ulong PaneSetSizeRva = 0x01D161A0;
+    private const ulong PaneSetScaleRva = 0x000D5400;
     private const ulong PaneSetSizeByScaleRva = 0x01D15E00;
     private const ulong PaneSetTextRva = 0x01D154E0;
     private const ulong PaneSetIsShowRva = 0x01D15BC0;
@@ -162,6 +164,8 @@ internal sealed unsafe class NativeMapTreasureBridge
     private const int PaneNamePtrOffset = 0x0B0;       // CPaneBase::pName_ (char*)
     private const int PaneSizeWidthOffset = 0x0F0;       // CPaneBase::size_.width (short)
     private const int PaneSizeHeightOffset = 0x0F2;      // CPaneBase::size_.height (short)
+    private const int PaneScaleOffset = 0x0F4;           // CPaneBase::scale_ (float2)
+    private const int PaneWorldScaleOffset = 0x0FC;      // CPaneBase::scaleOfWorld_ (float2)
     private const int PaneCenterOffset = 0x10C;          // CPaneBase::center_ (byte)
     private const int PaneTypeOffset = 0x112;            // CPaneBase::typeOfPane_ (byte)
     private const int TextStyleBlockOffset = 0x1B8;      // CTextBoxPane alphaBlend_ + fontSetting_
@@ -1066,6 +1070,55 @@ internal sealed unsafe class NativeMapTreasureBridge
 
         width = *(short*)(pane + PaneSizeWidthOffset);
         height = *(short*)(pane + PaneSizeHeightOffset);
+    }
+
+    public void GetPaneScale(nint pane, out float scaleX, out float scaleY)
+    {
+        scaleX = 1.0f;
+        scaleY = 1.0f;
+        if (!IsPlausiblePtr(pane))
+            return;
+
+        float sx = *(float*)(pane + PaneScaleOffset);
+        float sy = *(float*)(pane + PaneScaleOffset + sizeof(float));
+        if (float.IsFinite(sx) && float.IsFinite(sy))
+        {
+            scaleX = sx;
+            scaleY = sy;
+        }
+    }
+
+    public void GetPaneWorldScale(nint pane, out float worldScaleX, out float worldScaleY)
+    {
+        worldScaleX = 1.0f;
+        worldScaleY = 1.0f;
+        if (!IsPlausiblePtr(pane))
+            return;
+
+        float sx = *(float*)(pane + PaneWorldScaleOffset);
+        float sy = *(float*)(pane + PaneWorldScaleOffset + sizeof(float));
+        if (float.IsFinite(sx) && float.IsFinite(sy))
+        {
+            worldScaleX = sx;
+            worldScaleY = sy;
+        }
+    }
+
+    public void SetPaneSize(nint pane, int width, int height, bool setPos = false)
+    {
+        if (!IsPlausiblePtr(pane))
+            return;
+
+        ((delegate* unmanaged[Cdecl]<nint, int, int, byte, void>)(moduleBase + (nint)PaneSetSizeRva))(pane, width, height, setPos ? (byte)1 : (byte)0);
+    }
+
+    public void SetPaneScale(nint pane, float scaleX, float scaleY)
+    {
+        if (!IsPlausiblePtr(pane))
+            return;
+
+        FloatPoint sc = new() { X = scaleX, Y = scaleY };
+        ((delegate* unmanaged[Cdecl]<nint, FloatPoint*, void>)(moduleBase + (nint)PaneSetScaleRva))(pane, &sc);
     }
 
     public void GetControlViewPos(nint ctrl, out float x, out float y)
