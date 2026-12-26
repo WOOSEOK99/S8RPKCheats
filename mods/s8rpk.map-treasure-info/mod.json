@@ -1,0 +1,10 @@
+{
+  "id": "s8rpk.map-treasure-info",
+  "name": "지도 도시 명품정보",
+  "version": "0.1.0",
+  "apiVersion": 23,
+  "gameBuild": "69A67ED1",
+  "runtime": "jit",
+  "entry": "S8MapTreasureInfo.dll",
+  "type": "S8MapTreasureInfo.MapTreasureInfoMod"
+}
