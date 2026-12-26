@@ -75,6 +75,7 @@ internal sealed record TacticEditRequest(
     ushort OfficerId,
     string OfficerName,
     byte[] Levels,
+    byte[] Aptitudes,
     nint OwnerHwnd) : IOfficerEditRequest
 {
     public EditorSection Section => EditorSection.Ability;
@@ -82,7 +83,8 @@ internal sealed record TacticEditRequest(
 
 internal sealed record TacticEditResult(
     TacticEditRequest Request,
-    byte[] Levels);
+    byte[] Levels,
+    byte[] Aptitudes);
 
 internal sealed record SkillEditRequest(
     nint Layout,
@@ -91,6 +93,7 @@ internal sealed record SkillEditRequest(
     ushort OfficerId,
     string OfficerName,
     byte[] Levels,
+    byte[] Aptitudes,
     nint OwnerHwnd) : IOfficerEditRequest
 {
     public EditorSection Section => EditorSection.Skill;
@@ -98,7 +101,8 @@ internal sealed record SkillEditRequest(
 
 internal sealed record SkillEditResult(
     SkillEditRequest Request,
-    byte[] Levels);
+    byte[] Levels,
+    byte[] Aptitudes);
 
 internal sealed record AptitudeEditRequest(
     EditorSection Section,
@@ -165,10 +169,13 @@ internal sealed unsafe class OfficerEditDialogHost
     private const int IdCondMoney = 205;
 
     // Tactic / Skill IDs
+    private const int EnChange = 0x0300;
     private const int IdCatBtnStart = 300;         // 300..306
     private const int IdLevelBtnStart = 400;       // 400 + row*4 + lv (0..3)
     private const int IdQuickZero = 501;
     private const int IdQuickMax = 502;
+    private const int IdTabAptEdit = 510;
+    private const int IdTabAptReset = 511;
 
     // Aptitude IDs
     private const int IdAptEditStart = 600;        // 600..610
@@ -270,8 +277,14 @@ internal sealed unsafe class OfficerEditDialogHost
         public CatalogCategory[] Categories { get; set; } = [];
         public byte[] OriginalLevels { get; set; } = [];
         public byte[] WorkingLevels { get; set; } = [];
+        public byte[] OriginalAptitudes { get; set; } = [];
+        public byte[] WorkingAptitudes { get; set; } = [];
         public int ActiveCategoryIndex;
         public nint[] CategoryButtons { get; set; } = [];
+        public nint CategoryAptNameLabel;
+        public nint CategoryAptCurrentLabel;
+        public nint CategoryAptEdit;
+        public bool SuppressAptEditChange;
         public nint[] RowNameLabels { get; set; } = [];
         public nint[] RowStatusLabels { get; set; } = [];
         public nint[,] RowLevelButtons { get; set; } = new nint[0, 0];
@@ -365,12 +378,16 @@ internal sealed unsafe class OfficerEditDialogHost
                 state.Categories = OfficerCatalog.TacticCategories;
                 state.OriginalLevels = (byte[])tr.Levels.Clone();
                 state.WorkingLevels = (byte[])tr.Levels.Clone();
+                state.OriginalAptitudes = (byte[])tr.Aptitudes.Clone();
+                state.WorkingAptitudes = (byte[])tr.Aptitudes.Clone();
             }
             else if (mode == DialogMode.Skill && request is SkillEditRequest sr)
             {
                 state.Categories = OfficerCatalog.SkillCategories;
                 state.OriginalLevels = (byte[])sr.Levels.Clone();
                 state.WorkingLevels = (byte[])sr.Levels.Clone();
+                state.OriginalAptitudes = (byte[])sr.Aptitudes.Clone();
+                state.WorkingAptitudes = (byte[])sr.Aptitudes.Clone();
             }
 
             s_active = state;
@@ -493,8 +510,8 @@ internal sealed unsafe class OfficerEditDialogHost
             DialogMode.Param => (500, 336, $"능력수치 편집 — {name}"),
             DialogMode.Condition when request is ConditionEditRequest cr =>
                 (508, 372, $"기타 정보 편집 — {name} ({cr.StatusName})"),
-            DialogMode.Tactic => (564, 396, $"전법 편집 — {name}"),
-            DialogMode.Skill => (564, 436, $"특기 편집 — {name}"),
+            DialogMode.Tactic => (564, 438, $"전법 편집 — {name}"),
+            DialogMode.Skill => (564, 478, $"특기 편집 — {name}"),
             DialogMode.Aptitude => (628, 412, $"소양 편집 — {name}"),
             _ => (460, 300, $"편집 — {name}"),
         };
@@ -624,12 +641,20 @@ internal sealed unsafe class OfficerEditDialogHost
             state.CategoryButtons[i] = btn;
         }
 
+        // Active category aptitude row
+        int aptY = S(52);
+        state.CategoryAptNameLabel = AddStatic(state, parent, hInstance, "", S(20), aptY, S(92), S(26), SsLeft, true, state.FontBold, S);
+        state.CategoryAptCurrentLabel = AddStatic(state, parent, hInstance, "", S(116), aptY, S(122), S(26), SsLeft, false, state.FontSmall, S);
+        state.CategoryAptEdit = CreateEdit(parent, hInstance, "0", S(244), aptY + S(1), S(84), S(24), IdTabAptEdit, 3, state.FontNormal);
+        CreateButton(parent, hInstance, "0", S(336), aptY, S(44), S(26), IdTabAptReset, false, state.FontSmall);
+        AddStatic(state, parent, hInstance, "(0~255)", S(388), aptY, S(148), S(26), SsLeft, false, state.FontSmall, S);
+
         // Item rows (reused when switching categories)
         state.RowNameLabels = new nint[maxRows];
         state.RowStatusLabels = new nint[maxRows];
         state.RowLevelButtons = new nint[maxRows, 4];
 
-        int rowStartY = 58;
+        int rowStartY = 92;
         int rowPitch = 38;
         for (int r = 0; r < maxRows; r++)
         {
@@ -681,6 +706,17 @@ internal sealed unsafe class OfficerEditDialogHost
         }
 
         var cat = state.Categories[state.ActiveCategoryIndex];
+        SetWindowTextW(state.CategoryAptNameLabel, $"{cat.Name} 소양");
+        state.SuppressAptEditChange = true;
+        try
+        {
+            SetWindowTextW(state.CategoryAptEdit, state.WorkingAptitudes[state.ActiveCategoryIndex].ToString());
+        }
+        finally
+        {
+            state.SuppressAptEditChange = false;
+        }
+
         for (int r = 0; r < state.RowNameLabels.Length; r++)
         {
             if (r >= cat.Items.Length)
@@ -708,14 +744,42 @@ internal sealed unsafe class OfficerEditDialogHost
             }
         }
 
-        int changed = 0;
+        UpdateTabbedSummaryAndAptStatus(state);
+    }
+
+    private static void UpdateTabbedSummaryAndAptStatus(ActiveState state)
+    {
+        int activeIdx = state.ActiveCategoryIndex;
+        byte origApt = state.OriginalAptitudes[activeIdx];
+        byte curApt = state.WorkingAptitudes[activeIdx];
+        string aptStatus = origApt == curApt ? $"현재: {origApt}" : $"현재: {origApt} → {curApt}";
+        SetWindowTextW(state.CategoryAptCurrentLabel, aptStatus);
+
+        int changedLevels = 0;
         for (int i = 0; i < state.OriginalLevels.Length; i++)
         {
             if (state.OriginalLevels[i] != state.WorkingLevels[i])
-                changed++;
+                changedLevels++;
         }
 
-        SetWindowTextW(state.ChangeSummaryLabel, $"변경됨: {changed}개 / 전체 {state.OriginalLevels.Length}개");
+        int changedApts = 0;
+        for (int i = 0; i < state.OriginalAptitudes.Length; i++)
+        {
+            if (state.OriginalAptitudes[i] != state.WorkingAptitudes[i])
+                changedApts++;
+        }
+
+        string kindLabel = state.Mode == DialogMode.Tactic ? "전법" : "특기";
+        SetWindowTextW(state.ChangeSummaryLabel, $"변경됨: {kindLabel} {changedLevels} · 소양 {changedApts}");
+    }
+
+    private static void SyncActiveCategoryAptitudeFromEdit(ActiveState state)
+    {
+        if (state.CategoryAptEdit == 0 || state.ActiveCategoryIndex < 0 || state.ActiveCategoryIndex >= state.WorkingAptitudes.Length)
+            return;
+
+        byte fallback = state.WorkingAptitudes[state.ActiveCategoryIndex];
+        state.WorkingAptitudes[state.ActiveCategoryIndex] = (byte)ReadClampedLong(state.CategoryAptEdit, fallback, 0, byte.MaxValue);
     }
 
     private static nint BuildAptitudeControls(ActiveState state, nint parent, nint hInstance, Func<int, int> S)
@@ -932,7 +996,7 @@ internal sealed unsafe class OfficerEditDialogHost
 
                 case WmCommand:
                     if (state != null)
-                        return HandleCommand(hwnd, state, (int)(wParam & 0xFFFF));
+                        return HandleCommand(hwnd, state, (int)(wParam & 0xFFFF), (int)((wParam >> 16) & 0xFFFF));
                     break;
 
                 case WmClose:
@@ -951,7 +1015,7 @@ internal sealed unsafe class OfficerEditDialogHost
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    private static nint HandleCommand(nint hwnd, ActiveState state, int id)
+    private static nint HandleCommand(nint hwnd, ActiveState state, int id, int notify)
     {
         if (id == IdCancel)
         {
@@ -974,8 +1038,23 @@ internal sealed unsafe class OfficerEditDialogHost
 
         if (state.Mode is DialogMode.Tactic or DialogMode.Skill)
         {
+            if (id == IdTabAptEdit && notify == EnChange && !state.SuppressAptEditChange)
+            {
+                SyncActiveCategoryAptitudeFromEdit(state);
+                UpdateTabbedSummaryAndAptStatus(state);
+                return 0;
+            }
+
+            if (id == IdTabAptReset)
+            {
+                state.WorkingAptitudes[state.ActiveCategoryIndex] = 0;
+                RefreshTabbedLevelUI(state);
+                return 0;
+            }
+
             if (id >= IdCatBtnStart && id < IdCatBtnStart + state.Categories.Length)
             {
+                SyncActiveCategoryAptitudeFromEdit(state);
                 state.ActiveCategoryIndex = id - IdCatBtnStart;
                 RefreshTabbedLevelUI(state);
                 return 0;
@@ -1045,10 +1124,12 @@ internal sealed unsafe class OfficerEditDialogHost
                 break;
             }
             case DialogMode.Tactic when state.Request is TacticEditRequest tr:
-                state.OnApply(new TacticEditResult(tr, (byte[])state.WorkingLevels.Clone()));
+                SyncActiveCategoryAptitudeFromEdit(state);
+                state.OnApply(new TacticEditResult(tr, (byte[])state.WorkingLevels.Clone(), (byte[])state.WorkingAptitudes.Clone()));
                 break;
             case DialogMode.Skill when state.Request is SkillEditRequest sr:
-                state.OnApply(new SkillEditResult(sr, (byte[])state.WorkingLevels.Clone()));
+                SyncActiveCategoryAptitudeFromEdit(state);
+                state.OnApply(new SkillEditResult(sr, (byte[])state.WorkingLevels.Clone(), (byte[])state.WorkingAptitudes.Clone()));
                 break;
             case DialogMode.Aptitude when state.Request is AptitudeEditRequest ar:
             {

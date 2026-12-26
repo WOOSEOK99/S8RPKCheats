@@ -13,6 +13,8 @@ internal sealed unsafe class FamePanelController
     private const string EditButtonLabel = "[편집]";
     private const int EditButtonWidth = 68;
     private const int MinEditButtonHeight = 24;
+    private const int BracketButtonWidth = 84;
+    private const int BracketButtonMinHeight = 32;
     private const int EditHitPadX = 6;
     private const int EditHitPadY = 4;
 
@@ -554,6 +556,7 @@ internal sealed unsafe class FamePanelController
             return;
 
         int changed = 0;
+        int aptChanged = 0;
         int mismatch = 0;
         for (int i = 0; i < 35; i++)
         {
@@ -568,10 +571,23 @@ internal sealed unsafe class FamePanelController
             }
         }
 
-        if (changed > 0)
+        for (int i = 0; i < 7 && i < result.Aptitudes.Length; i++)
+        {
+            byte howToId = (byte)(i + 1);
+            byte cur = bridge.GetHowTo(req.Person, howToId);
+            byte target = result.Aptitudes[i];
+            if (target != cur)
+            {
+                aptChanged++;
+                bridge.SetHowTo(req.Person, howToId, target);
+                if (bridge.GetHowTo(req.Person, howToId) != target) mismatch++;
+            }
+        }
+
+        if (changed > 0 || aptChanged > 0)
             bridge.RefreshLayout(EditorSection.Ability, state.Layout, req.Person);
 
-        log($"전법 적용 완료: officer={req.OfficerId}({req.OfficerName}), 변경={changed}, 불일치={mismatch}");
+        log($"전법 적용 완료: officer={req.OfficerId}({req.OfficerName}), 전법변경={changed}, 소양변경={aptChanged}, 불일치={mismatch}");
     }
 
     private void ApplySkills(PanelState state, SkillEditResult result)
@@ -581,6 +597,7 @@ internal sealed unsafe class FamePanelController
             return;
 
         int changed = 0;
+        int aptChanged = 0;
         int mismatch = 0;
         for (int i = 0; i < 24; i++)
         {
@@ -595,10 +612,23 @@ internal sealed unsafe class FamePanelController
             }
         }
 
-        if (changed > 0)
+        for (int i = 0; i < 4 && i < result.Aptitudes.Length; i++)
+        {
+            byte howToId = (byte)(8 + i);
+            byte cur = bridge.GetHowTo(req.Person, howToId);
+            byte target = result.Aptitudes[i];
+            if (target != cur)
+            {
+                aptChanged++;
+                bridge.SetHowTo(req.Person, howToId, target);
+                if (bridge.GetHowTo(req.Person, howToId) != target) mismatch++;
+            }
+        }
+
+        if (changed > 0 || aptChanged > 0)
             bridge.RefreshLayout(EditorSection.Skill, state.Layout, req.Person);
 
-        log($"특기 적용 완료: officer={req.OfficerId}({req.OfficerName}), 변경={changed}, 불일치={mismatch}");
+        log($"특기 적용 완료: officer={req.OfficerId}({req.OfficerName}), 특기변경={changed}, 소양변경={aptChanged}, 불일치={mismatch}");
     }
 
     private void ApplyAptitudes(PanelState state, AptitudeEditResult result)
@@ -709,7 +739,10 @@ internal sealed unsafe class FamePanelController
                 var levels = new byte[35];
                 for (int i = 0; i < 35; i++)
                     levels[i] = (byte)Math.Clamp((int)bridge.GetEnabledAbility(person, (byte)(i + 1)), 0, 3);
-                var req = new TacticEditRequest(state.Layout, state.Dialog, person, officerId, officerName, levels, ownerHwnd);
+                var aptitudes = new byte[7];
+                for (int i = 0; i < 7; i++)
+                    aptitudes[i] = bridge.GetHowTo(person, (byte)(i + 1));
+                var req = new TacticEditRequest(state.Layout, state.Dialog, person, officerId, officerName, levels, aptitudes, ownerHwnd);
                 if (officerDialogs.OpenTactics(req, EnqueueOfficerApply))
                     log($"전법 편집 팝업 열기: officer={officerId}({officerName})");
                 break;
@@ -719,7 +752,10 @@ internal sealed unsafe class FamePanelController
                 var levels = new byte[24];
                 for (int i = 0; i < 24; i++)
                     levels[i] = (byte)Math.Clamp((int)bridge.GetEnabledSkillBase(person, (byte)(i + 1)), 0, 3);
-                var req = new SkillEditRequest(state.Layout, state.Dialog, person, officerId, officerName, levels, ownerHwnd);
+                var aptitudes = new byte[4];
+                for (int i = 0; i < 4; i++)
+                    aptitudes[i] = bridge.GetHowTo(person, (byte)(8 + i));
+                var req = new SkillEditRequest(state.Layout, state.Dialog, person, officerId, officerName, levels, aptitudes, ownerHwnd);
                 if (officerDialogs.OpenSkills(req, EnqueueOfficerApply))
                     log($"특기 편집 팝업 열기: officer={officerId}({officerName})");
                 break;
@@ -835,10 +871,10 @@ internal sealed unsafe class FamePanelController
             }
         }
 
-        int btnW = EditButtonWidth;
-        int btnH = Math.Max(MinEditButtonHeight, header.H);
+        int btnW = BracketButtonWidth;
+        int btnH = Math.Max(BracketButtonMinHeight, header.H + 4);
         int btnLocalX = Math.Max(headerLocalX + 76, rightEdge - btnW);
-        int btnLocalY = headerLocalY;
+        int btnLocalY = Math.Max(0, headerLocalY - 2);
 
         nint styleSource = textPanes.FirstOrDefault(tp => IsMartialLabelText(tp.Text)).Pane;
         if (styleSource == 0)
@@ -898,8 +934,8 @@ internal sealed unsafe class FamePanelController
         int bgLocalY = (int)MathF.Round(bgY - rootY);
         int row0LocalY = hasRow0 ? (int)MathF.Round(row0Y - rootY) : bgLocalY;
 
-        int btnW = EditButtonWidth;
-        int btnH = MinEditButtonHeight+8;
+        int btnW = BracketButtonWidth;
+        int btnH = Math.Max(BracketButtonMinHeight, MinEditButtonHeight + 8);
         int btnLocalX = (row0LocalY - bgLocalY >= 30) ? bgLocalX + bgW - btnW - 14 : bgLocalX + 14;
         int btnLocalY = (row0LocalY - bgLocalY >= 30) ? bgLocalY + 6 : bgLocalY + 10;
 
@@ -990,8 +1026,8 @@ internal sealed unsafe class FamePanelController
             return;
         }
 
-        int btnW = EditButtonWidth;
-        int btnH = MinEditButtonHeight;
+        int btnW = BracketButtonWidth;
+        int btnH = BracketButtonMinHeight;
         var candidates = new List<(int X, int Y)>
         {
             (bgLocalX + bgW - btnW - 14, bgLocalY + 10),
@@ -1077,15 +1113,13 @@ internal sealed unsafe class FamePanelController
             styleSource = headerPane;
         }
 
-        int btnW = EditButtonWidth;
-        int btnH = Math.Max(MinEditButtonHeight, hh);
-        int rightEdge = Math.Max(headerLocalX + hw + 156, bgLocalX + bgW - 14);
-        int editX = rightEdge - 148;
-        int aptX = rightEdge - 68;
+        int btnW = BracketButtonWidth;
+        int btnH = Math.Max(BracketButtonMinHeight, hh + 4);
+        int rightEdge = Math.Max(headerLocalX + hw + btnW + 8, bgLocalX + bgW - 14);
+        int editX = rightEdge - btnW;
+        int editY = Math.Max(0, headerLocalY - 2);
 
-        nint editPane = bridge.CreateEditButtonPane(state.Layout, editX, headerLocalY, btnW, btnH, styleSource, EditButtonLabel);
-        nint aptPane = bridge.CreateEditButtonPane(state.Layout, aptX, headerLocalY, btnW, btnH, styleSource, EditButtonLabel);
-
+        nint editPane = bridge.CreateEditButtonPane(state.Layout, editX, editY, btnW, btnH, styleSource, EditButtonLabel);
         if (editPane != 0)
         {
             state.Buttons.Add(new ButtonSlot
@@ -1095,21 +1129,8 @@ internal sealed unsafe class FamePanelController
                 Pane = editPane,
                 OriginalStyle = bridge.SaveFontBlock(editPane),
             });
+            log($"{sectionLabel} [편집] 버튼 연결: bgX={bgLocalX}, bgW={bgW}, header=({headerLocalX},{headerLocalY},{hw}x{hh}), edit=({editX},{editY},{btnW}x{btnH}), bodyStyle={(styleSource != headerPane)}");
         }
-
-        if (aptPane != 0)
-        {
-            state.Buttons.Add(new ButtonSlot
-            {
-                Action = ButtonAction.EditAptitude,
-                Label = EditButtonLabel,
-                Pane = aptPane,
-                OriginalStyle = bridge.SaveFontBlock(aptPane),
-            });
-        }
-
-        if (state.Buttons.Count > 0)
-            log($"{sectionLabel} [편집] 버튼 2종 연결: bgX={bgLocalX}, bgW={bgW}, header=({headerLocalX},{headerLocalY},{hw}x{hh}), primary=({editX},{headerLocalY}), apt=({aptX},{headerLocalY}), bodyStyle={(styleSource != headerPane)}");
     }
 
     private bool TryGetButtonScreenRect(PanelState state, ButtonSlot slot, out PaneRect rect)
@@ -1142,8 +1163,8 @@ internal sealed unsafe class FamePanelController
         ButtonAction.EditFame => "명성 편집 (무명·문명·악명)",
         ButtonAction.EditParams => "능력수치 편집 (기본 능력·EXP)",
         ButtonAction.EditCondition => "기타 정보 편집 (공적·충성·전략P·행동력·소지금)",
-        ButtonAction.EditTactics => "전법 편집 (7계통 35종)",
-        ButtonAction.EditSkills => "특기 편집 (4계통 24종)",
+        ButtonAction.EditTactics => "전법·전법 소양 편집 (7계통 35종)",
+        ButtonAction.EditSkills => "특기·특기 소양 편집 (4계통 24종)",
         ButtonAction.EditAptitude => "소양 편집 (전법 7종·특기 4종)",
         _ => "",
     };
