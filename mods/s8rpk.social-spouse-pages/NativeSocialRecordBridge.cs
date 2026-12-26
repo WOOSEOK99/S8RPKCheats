@@ -20,7 +20,9 @@ internal sealed unsafe class NativeSocialRecordBridge
     private const ulong ScreenInfoRva = 0x02EA67D8;
     private const ulong CurrentSocialRecordRva = 0x02EA6678;     // san8r::SocialRecordLayout::m_pCurrentSocialRecord
     private const ulong PtrPoolUseHeadRva = 0x034C8630;          // tlib::ptr_pool::ms_list.m_ppUseHead
+    private const ulong PtrPoolMaxSizeRva = 0x034C8658;          // tlib::ptr_pool::ms_list.m_nMaxSize (0x034C8620 + 0x38)
     private const ulong PersonPtrListVtableRva = 0x02578A30;     // tlib::ptr_list<san8r::PersonData*>::vftable
+    private const ulong PersonPtrListLockRva = 0x00010D10;       // tlib::ptr_list<...>::lock(void)
 
     // VTables & hooked slots (verified from SAN8RPK.exe .rdata + SAN8RPK.pdb)
     private const ulong SocialRecordLayoutVtableRva = 0x026DBA90;
@@ -66,6 +68,8 @@ internal sealed unsafe class NativeSocialRecordBridge
     private const int UiMakerCountOffset = 0x150;                // CUILayout::m_cUIMaker.m_nPartsNum
     private const int PaneSizeWidthOffset = 0x0F0;               // CPaneBase::size_.width (short)
     private const int PaneSizeHeightOffset = 0x0F2;              // CPaneBase::size_.height (short)
+    private const int TextStyleBlockOffset = 0x1B8;              // CTextBoxPane::alphaBlend_ + fontSetting_
+    private const int TextStyleBlockSize = 0x264 - 0x1B8;        // 0xAC bytes (matches NativeFameBridge)
     private const int PersonIdOffset = 0x008;                    // PersonData::m_ID
 
     private const int SocialLayoutKeyPersonCtrlOffset = 0x1D0;   // SocialRecordLayout::m_pKeyPerson
@@ -505,6 +509,9 @@ internal sealed unsafe class NativeSocialRecordBridge
         Unsafe.InitBlockUnaligned(buf, 0, SocialPersonGroupListSize);
 
         nint ptrListVtable = moduleBase + (nint)PersonPtrListVtableRva;
+        var lockPtrList = (delegate* unmanaged[Cdecl]<nint, void>)(moduleBase + (nint)PersonPtrListLockRva);
+
+        // Pre-seed vtables so finally (~SocialPersonGroupList) is always safe on partial init.
         *(nint*)(buf + GroupListAllPersonOffset) = ptrListVtable;
         for (int i = 0; i < GroupListCount; i++)
             *(nint*)(buf + GroupListGroupsOffset + i * GroupListStride) = ptrListVtable;
@@ -514,6 +521,23 @@ internal sealed unsafe class NativeSocialRecordBridge
 
         try
         {
+            // Every tlib::ptr_list must call lock() to allocate a valid m_unique_link slot
+            // from tlib::ptr_pool::ms_list before CreateList/Sort touch it.
+            nint allListPtr = (nint)(buf + GroupListAllPersonOffset);
+            *(nint*)(allListPtr + 8) = 0;
+            lockPtrList(allListPtr);
+            if (!IsPlausiblePtr(*(nint*)(allListPtr + 8)))
+                return [];
+
+            for (int i = 0; i < GroupListCount; i++)
+            {
+                nint groupListPtr = (nint)(buf + GroupListGroupsOffset + i * GroupListStride);
+                *(nint*)(groupListPtr + 8) = 0;
+                lockPtrList(groupListPtr);
+                if (!IsPlausiblePtr(*(nint*)(groupListPtr + 8)))
+                    return [];
+            }
+
             ((delegate* unmanaged[Cdecl]<nint, nint, void>)(moduleBase + (nint)SocialRecordCreateListRva))(keyPerson, (nint)buf);
             ((delegate* unmanaged[Cdecl]<nint, void>)(moduleBase + (nint)SocialGroupListSortRva))((nint)buf);
 
@@ -524,19 +548,23 @@ internal sealed unsafe class NativeSocialRecordBridge
             if (IsPlausiblePtr(uniqueLink) && expectedCount > 0)
             {
                 nint* useHeads = *(nint**)(moduleBase + (nint)PtrPoolUseHeadRva);
+                uint maxSize = *(uint*)(moduleBase + (nint)PtrPoolMaxSizeRva);
                 if (useHeads != null && IsPlausiblePtr((nint)useHeads))
                 {
                     uint uniqueId = *(uint*)uniqueLink;
-                    nint node = useHeads[uniqueId];
-                    int steps = 0;
-
-                    while (IsPlausiblePtr(node) && steps++ < MaxSpouseListWalk)
+                    if (uniqueId < maxSize)
                     {
-                        nint person = *(nint*)node;
-                        if (IsPlausiblePtr(person) && GetOfficerId(person) != 0 && seen.Add(person))
-                            result.Add(person);
+                        nint node = useHeads[uniqueId];
+                        int steps = 0;
 
-                        node = *(nint*)(node + 8);
+                        while (IsPlausiblePtr(node) && steps++ < MaxSpouseListWalk)
+                        {
+                            nint person = *(nint*)node;
+                            if (IsPlausiblePtr(person) && GetOfficerId(person) != 0 && seen.Add(person))
+                                result.Add(person);
+
+                            node = *(nint*)(node + 8);
+                        }
                     }
                 }
             }
@@ -828,8 +856,8 @@ internal sealed unsafe class NativeSocialRecordBridge
         int localY,
         int width,
         int height,
-        string initialText,
-        int palette)
+        nint styleSourcePane,
+        string initialText)
     {
         if (!IsPlausiblePtr(symbiotic))
             return 0;
@@ -846,10 +874,21 @@ internal sealed unsafe class NativeSocialRecordBridge
         if (!IsPlausiblePtr(pane))
             return 0;
 
-        ((delegate* unmanaged[Cdecl]<nint, ulong, void>)(moduleBase + (nint)ApplyTextStyleFlagRva))(pane, PagerTextStyleFlag);
+        if (IsPlausiblePtr(styleSourcePane))
+        {
+            Buffer.MemoryCopy(
+                (void*)(styleSourcePane + TextStyleBlockOffset),
+                (void*)(pane + TextStyleBlockOffset),
+                TextStyleBlockSize,
+                TextStyleBlockSize);
+        }
+        else
+        {
+            ((delegate* unmanaged[Cdecl]<nint, ulong, void>)(moduleBase + (nint)ApplyTextStyleFlagRva))(pane, PagerTextStyleFlag);
+        }
+
         SetPanePos(pane, localX, localY);
         SetPaneText(pane, initialText);
-        SetPaneFontColor(pane, palette);
         SetPaneVisible(pane, true);
         return pane;
     }

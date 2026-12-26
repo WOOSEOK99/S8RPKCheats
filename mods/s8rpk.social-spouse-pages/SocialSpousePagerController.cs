@@ -6,9 +6,8 @@ namespace S8SocialSpousePages;
 internal sealed unsafe class SocialSpousePagerController
 {
     private const int SpousesPerPage = 3;
-    private const int SpousePagesGoldPalette = 14;    // Matches S8ModManager / s8rpk.family-info
-    private const int PagerWidth = 104;
-    private const int PagerHeight = 28;
+    private const int PagerWidth = 136;
+    private const int PagerHeight = 32;
     private const float HitPadX = 4f;
     private const float HitPadY = 4f;
     private const int MaxAttachAttempts = 60;
@@ -46,6 +45,9 @@ internal sealed unsafe class SocialSpousePagerController
         public bool ResolutionLogged { get; set; }
         public bool AttachFailureLogged { get; set; }
         public int AttachAttempts { get; set; }
+        public int LastRenderedPage { get; set; } = -1;
+        public int LastRenderedPageCount { get; set; } = -1;
+        public bool? LastRenderedVisible { get; set; }
     }
 
     private readonly NativeSocialRecordBridge bridge;
@@ -319,8 +321,10 @@ internal sealed unsafe class SocialSpousePagerController
     private bool EnsurePagerPane(PagerState state)
     {
         int fallbackY = state.IsTopLeftSection ? 59 : 269;
-        int localX = 224;
+        int localX = 214;
         int localY = fallbackY;
+        int pagerH = PagerHeight;
+        nint styleSource = 0;
         string headerText = "";
 
         nint* panes = null;
@@ -339,26 +343,29 @@ internal sealed unsafe class SocialSpousePagerController
                 bridge.TryGetPaneAbsPos(headerPane, out float hx, out float hy) &&
                 bridge.TryGetPaneAbsPos(barPane, out float bx, out float by))
             {
+                bridge.GetPaneSize(headerPane, out _, out int headerH);
                 bridge.GetPaneSize(barPane, out int barW, out _);
                 headerText = bridge.ReadPaneText(headerPane).Trim();
+                styleSource = headerPane;
 
                 int headerLocalX = (int)MathF.Round(hx - rootX);
                 int headerLocalY = (int)MathF.Round(hy - rootY);
                 int barLocalX = (int)MathF.Round(bx - rootX);
 
-                int desiredX = headerLocalX + 200;
+                int desiredX = headerLocalX + 190;
                 int minX = headerLocalX + 160;
-                int maxX = barLocalX + barW - PagerWidth - 24;
+                int maxX = barLocalX + barW - PagerWidth - 40;
 
                 localX = maxX >= minX
                     ? Math.Clamp(desiredX, minX, maxX)
                     : Math.Max(headerLocalX + 8, barLocalX + barW - PagerWidth - 16);
                 localY = headerLocalY;
+                pagerH = Math.Max(PagerHeight, headerH + 4);
             }
         }
 
         string initialText = FormatPagerText(state.CurrentPage, state.PageCount);
-        nint pane = bridge.CreatePagerPane(state.SymbioticLayout, localX, localY, PagerWidth, PagerHeight, initialText, SpousePagesGoldPalette);
+        nint pane = bridge.CreatePagerPane(state.SymbioticLayout, localX, localY, PagerWidth, pagerH, styleSource, initialText);
         if (pane == 0)
         {
             if (!state.AttachFailureLogged)
@@ -370,7 +377,7 @@ internal sealed unsafe class SocialSpousePagerController
         }
 
         state.PagerPane = pane;
-        log($"페이지 이동 UI 생성 완료: section={(state.IsTopLeftSection ? "TopLeft" : "BottomLeft")}, header='{headerText}', pos=({localX},{localY},{PagerWidth}x{PagerHeight}), pane=0x{pane:X}, text='{initialText}'");
+        log($"페이지 이동 UI 생성 완료: section={(state.IsTopLeftSection ? "TopLeft" : "BottomLeft")}, header='{headerText}', pos=({localX},{localY},{PagerWidth}x{pagerH}), pane=0x{pane:X}, text='{initialText}'");
         return true;
     }
 
@@ -429,19 +436,27 @@ internal sealed unsafe class SocialSpousePagerController
             return;
 
         bool visible = state.PageCount > 1;
-        if (visible)
+        if (visible && (state.LastRenderedPage != state.CurrentPage || state.LastRenderedPageCount != state.PageCount))
         {
             bridge.SetPaneText(state.PagerPane, FormatPagerText(state.CurrentPage, state.PageCount));
-            bridge.SetPaneFontColor(state.PagerPane, SpousePagesGoldPalette);
+            state.LastRenderedPage = state.CurrentPage;
+            state.LastRenderedPageCount = state.PageCount;
         }
 
-        bridge.SetPaneVisible(state.PagerPane, visible);
+        if (state.LastRenderedVisible != visible)
+        {
+            bridge.SetPaneVisible(state.PagerPane, visible);
+            state.LastRenderedVisible = visible;
+        }
     }
 
     private void HidePager(PagerState state)
     {
-        if (state.PagerPane != 0)
+        if (state.PagerPane != 0 && state.LastRenderedVisible != false)
+        {
             bridge.SetPaneVisible(state.PagerPane, false);
+            state.LastRenderedVisible = false;
+        }
     }
 
     private bool TryGetPagerScreenRect(PagerState state, out PaneRect rect)
