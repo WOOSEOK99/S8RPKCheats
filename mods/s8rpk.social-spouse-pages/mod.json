@@ -1,0 +1,10 @@
+{
+  "id": "s8rpk.social-spouse-pages",
+  "name": "상관도 배우자 페이지",
+  "version": "0.1.0",
+  "apiVersion": 23,
+  "gameBuild": "69A67ED1",
+  "runtime": "jit",
+  "entry": "S8SocialSpousePages.dll",
+  "type": "S8SocialSpousePages.SocialSpousePagesMod"
+}
