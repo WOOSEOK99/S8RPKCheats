@@ -542,7 +542,8 @@ internal sealed unsafe class FamePanelController
         bool ctrlOk = bridge.TryGetControlAbsPos(state.FameLayout, out float ctrlX, out float ctrlY);
         bool walkOk = bridge.TryWalkControlAbsPos(state.FameLayout, out float walkX, out float walkY);
         nint rootPane = bridge.GetLayoutRootPane(state.FameLayout);
-        bool rootOk = rootPane != 0 && bridge.TryGetPaneAbsPos(rootPane, out float rootX, out float rootY);
+        float rootX = 0f, rootY = 0f;
+        bool rootOk = rootPane != 0 && bridge.TryGetPaneAbsPos(rootPane, out rootX, out rootY);
         log($"Operate#{state.OperateCount}: shown={shown}, parentShown={parentShown}, status=0x{status:X8}, person={personSource}/{officerId}, ctrlAbs={(ctrlOk ? $"({ctrlX:0},{ctrlY:0})" : "fail")}, walkAbs={(walkOk ? $"({walkX:0},{walkY:0})" : "fail")}, rootAbs={(rootOk ? $"({rootX:0},{rootY:0})" : "fail")}");
     }
 
