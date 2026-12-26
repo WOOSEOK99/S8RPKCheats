@@ -1,5 +1,3 @@
-using S8.Scripting;
-
 namespace S8FameEditor;
 
 internal sealed unsafe class FamePanelController
@@ -7,6 +5,7 @@ internal sealed unsafe class FamePanelController
     private const int TextLayerStartIndex = 5;    // InfoFameLayout::UIMAKER_LAYER::LAYER_TEXT_0
     private const int TextLayerEndIndex = 15;     // InfoFameLayout::UIMAKER_LAYER::LAYER_TEXT_10
     private const int MaxResolveAttempts = 30;
+    private const int MaxClickDiagLogs = 12;
     private const int HoverGoldPalette = 14;      // Native gold font color property (matches family-info)
     private const int DefaultResetWidth = 44;
     private const int MinResetHeight = 22;
@@ -49,6 +48,9 @@ internal sealed unsafe class FamePanelController
         public bool RowsResolved { get; set; }
         public int ResolveAttempts { get; set; }
         public bool ResolveFailureLogged { get; set; }
+        public bool ScreenRectsLogged { get; set; }
+        public int OperateCount { get; set; }
+        public int ClickDiagCount { get; set; }
         public List<FameRow> Rows { get; } = new(3);
         public HitTarget Hovered { get; set; } = HitTarget.None;
         public HitTarget Pressed { get; set; } = HitTarget.None;
@@ -79,6 +81,49 @@ internal sealed unsafe class FamePanelController
         this.log = log;
     }
 
+    public void OnBasicPageUpdated(nint fameLayout, nint person)
+    {
+        if (!bridge.HasLiveWorldRoot() || !NativeFameBridge.IsPlausiblePtr(fameLayout))
+            return;
+
+        if (!bridge.TryFindPersonDialog(fameLayout, out nint dialog))
+            return;
+
+        if (!panels.TryGetValue(fameLayout, out var state))
+        {
+            state = new PanelState { FameLayout = fameLayout, Dialog = dialog };
+            panels[fameLayout] = state;
+        }
+        else
+        {
+            state.Dialog = dialog;
+        }
+
+        nint activePerson = NativeFameBridge.IsPlausiblePtr(person) && bridge.GetOfficerId(person) != 0
+            ? person
+            : bridge.GetDisplayedPerson(dialog, out _);
+        ushort officerId = activePerson != 0 ? bridge.GetOfficerId(activePerson) : (ushort)0;
+
+        if (activePerson != 0 && officerId != 0 &&
+            (state.LastPerson != activePerson || state.LastOfficerId != officerId))
+        {
+            ClearHoverAndPressed(state);
+            state.LastPerson = activePerson;
+            state.LastOfficerId = officerId;
+        }
+
+        if (!state.RowsResolved)
+        {
+            TryResolveAndAttachRows(state, forceAttempt: true);
+            if (state.RowsResolved && !state.ScreenRectsLogged)
+                LogScreenRects(state);
+        }
+        else
+        {
+            RefreshSavedStyles(state);
+        }
+    }
+
     public void OnLayoutOperate(nint fameLayout)
     {
         if (!bridge.HasLiveWorldRoot() || !bridge.TryFindPersonDialog(fameLayout, out nint dialog))
@@ -94,8 +139,12 @@ internal sealed unsafe class FamePanelController
             state.Dialog = dialog;
         }
 
-        nint person = bridge.GetFocusedPerson(dialog);
+        state.OperateCount++;
+        nint person = bridge.GetDisplayedPerson(dialog, out string personSource);
         ushort officerId = person != 0 ? bridge.GetOfficerId(person) : (ushort)0;
+
+        if (state.OperateCount is 1 or 60)
+            LogOperateSnapshot(state, personSource, officerId);
 
         if (person == 0 || officerId == 0)
         {
@@ -114,15 +163,24 @@ internal sealed unsafe class FamePanelController
 
         if (!state.RowsResolved)
         {
-            TryResolveAndAttachRows(state);
+            TryResolveAndAttachRows(state, forceAttempt: false);
             if (!state.RowsResolved)
                 return;
+            if (!state.ScreenRectsLogged)
+                LogScreenRects(state);
         }
 
         bool down = bridge.IsLeftMouseDown();
+        bool shown = bridge.IsControlShown(fameLayout);
+        bool hasCursor = bridge.TryGetGameCursor(out float cx, out float cy);
 
-        if (activeEdit != null || !bridge.IsControlShown(fameLayout) || !bridge.TryGetGameCursor(out float cx, out float cy))
+        if (activeEdit != null || !shown || !hasCursor)
         {
+            if (down != state.WasLeftDown && state.ClickDiagCount < MaxClickDiagLogs)
+            {
+                state.ClickDiagCount++;
+                log($"클릭 진단({(down ? "DOWN" : "UP")} 무시): activeEdit={activeEdit != null}, shown={shown}, hasCursor={hasCursor}, cursor=({cx:0},{cy:0})");
+            }
             ClearHoverAndPressed(state);
             state.WasLeftDown = down;
             return;
@@ -133,6 +191,12 @@ internal sealed unsafe class FamePanelController
 
         bool wasDown = state.WasLeftDown;
         state.WasLeftDown = down;
+
+        if (wasDown != down && state.ClickDiagCount < MaxClickDiagLogs)
+        {
+            state.ClickDiagCount++;
+            log($"클릭 진단({(down ? "DOWN" : "UP")}): cursor=({cx:0},{cy:0}), shown={shown}, hit={hovered.Kind}/{KindLabel(hovered.Fame)}, {FormatFirstRowScreenRect(state)}");
+        }
 
         if (state.SuppressUntilMouseUp)
         {
@@ -184,7 +248,7 @@ internal sealed unsafe class FamePanelController
             return;
         }
 
-        nint currentPerson = bridge.GetFocusedPerson(edit.Dialog);
+        nint currentPerson = bridge.GetDisplayedPerson(edit.Dialog, out _);
         ushort currentOfficerId = currentPerson != 0 ? bridge.GetOfficerId(currentPerson) : (ushort)0;
         if (currentPerson != edit.Person || currentOfficerId != edit.OfficerId)
         {
@@ -289,10 +353,13 @@ internal sealed unsafe class FamePanelController
         }
     }
 
-    private void TryResolveAndAttachRows(PanelState state)
+    private void TryResolveAndAttachRows(PanelState state, bool forceAttempt)
     {
-        if (state.ResolveAttempts >= MaxResolveAttempts)
+        if (!forceAttempt && state.ResolveAttempts >= MaxResolveAttempts && state.ResolveAttempts % MaxResolveAttempts != 0)
+        {
+            state.ResolveAttempts++;
             return;
+        }
 
         state.ResolveAttempts++;
 
@@ -424,17 +491,20 @@ internal sealed unsafe class FamePanelController
 
     private HitTarget HitTest(PanelState state, float cursorX, float cursorY)
     {
+        if (!bridge.TryGetLayoutScreenOrigin(state.FameLayout, out float layoutX, out float layoutY, out float rootX, out float rootY, out _))
+            return HitTarget.None;
+
         foreach (var row in state.Rows)
         {
             float resetRight = float.MinValue;
-            if (row.ResetPane != 0 && TryGetPaneRect(row.ResetPane, MinValueHitPaddingY, out var resetRect))
+            if (row.ResetPane != 0 && TryGetPaneScreenRect(row.ResetPane, layoutX, layoutY, rootX, rootY, MinValueHitPaddingY, out var resetRect))
             {
                 resetRight = resetRect.Right;
                 if (resetRect.Contains(cursorX, cursorY))
                     return new HitTarget(HitKind.Reset, row.Kind);
             }
 
-            if (TryGetPaneRect(row.ValuePane, MinValueHitPaddingY, out var valueRect))
+            if (TryGetPaneScreenRect(row.ValuePane, layoutX, layoutY, rootX, rootY, MinValueHitPaddingY, out var valueRect))
             {
                 if (resetRight > float.MinValue && valueRect.Left < resetRight + HitGap)
                     valueRect = valueRect with { Left = resetRight + HitGap };
@@ -447,7 +517,7 @@ internal sealed unsafe class FamePanelController
         return HitTarget.None;
     }
 
-    private bool TryGetPaneRect(nint pane, float padY, out PaneRect rect)
+    private bool TryGetPaneScreenRect(nint pane, float layoutX, float layoutY, float rootX, float rootY, float padY, out PaneRect rect)
     {
         rect = default;
         if (!bridge.TryGetPaneAbsPos(pane, out float x, out float y))
@@ -457,8 +527,60 @@ internal sealed unsafe class FamePanelController
         if (w <= 0 || h <= 0)
             return false;
 
-        rect = new PaneRect(x, y - padY, x + w, y + h + padY);
+        float screenX = layoutX + (x - rootX);
+        float screenY = layoutY + (y - rootY);
+        rect = new PaneRect(screenX, screenY - padY, screenX + w, screenY + h + padY);
         return true;
+    }
+
+    private void LogOperateSnapshot(PanelState state, string personSource, ushort officerId)
+    {
+        bool shown = bridge.IsControlShown(state.FameLayout);
+        nint parent = bridge.GetControlParent(state.FameLayout);
+        bool parentShown = parent != 0 && bridge.IsControlShown(parent);
+        uint status = bridge.GetControlStatusFlags(state.FameLayout);
+        bool ctrlOk = bridge.TryGetControlAbsPos(state.FameLayout, out float ctrlX, out float ctrlY);
+        bool walkOk = bridge.TryWalkControlAbsPos(state.FameLayout, out float walkX, out float walkY);
+        nint rootPane = bridge.GetLayoutRootPane(state.FameLayout);
+        bool rootOk = rootPane != 0 && bridge.TryGetPaneAbsPos(rootPane, out float rootX, out float rootY);
+        log($"Operate#{state.OperateCount}: shown={shown}, parentShown={parentShown}, status=0x{status:X8}, person={personSource}/{officerId}, ctrlAbs={(ctrlOk ? $"({ctrlX:0},{ctrlY:0})" : "fail")}, walkAbs={(walkOk ? $"({walkX:0},{walkY:0})" : "fail")}, rootAbs={(rootOk ? $"({rootX:0},{rootY:0})" : "fail")}");
+    }
+
+    private void LogScreenRects(PanelState state)
+    {
+        state.ScreenRectsLogged = true;
+        if (!bridge.TryGetLayoutScreenOrigin(state.FameLayout, out float layoutX, out float layoutY, out float rootX, out float rootY, out string originSource))
+        {
+            log($"화면 좌표 변환 실패: origin={originSource}");
+            return;
+        }
+
+        foreach (var row in state.Rows)
+        {
+            string resetStr = row.ResetPane != 0 && TryGetPaneScreenRect(row.ResetPane, layoutX, layoutY, rootX, rootY, MinValueHitPaddingY, out var rr)
+                ? $"({rr.Left:0},{rr.Top:0})-({rr.Right:0},{rr.Bottom:0})"
+                : "none";
+            string valStr = TryGetPaneScreenRect(row.ValuePane, layoutX, layoutY, rootX, rootY, MinValueHitPaddingY, out var vr)
+                ? $"({vr.Left:0},{vr.Top:0})-({vr.Right:0},{vr.Bottom:0})"
+                : "none";
+            log($"화면 히트 영역({originSource}, origin=({layoutX:0},{layoutY:0}), root=({rootX:0},{rootY:0})): {KindLabel(row.Kind)} reset={resetStr} value={valStr}");
+        }
+    }
+
+    private string FormatFirstRowScreenRect(PanelState state)
+    {
+        if (state.Rows.Count == 0 ||
+            !bridge.TryGetLayoutScreenOrigin(state.FameLayout, out float layoutX, out float layoutY, out float rootX, out float rootY, out string originSource))
+            return "row0=none";
+
+        var row = state.Rows[0];
+        string resetStr = row.ResetPane != 0 && TryGetPaneScreenRect(row.ResetPane, layoutX, layoutY, rootX, rootY, MinValueHitPaddingY, out var rr)
+            ? $"({rr.Left:0},{rr.Top:0})-({rr.Right:0},{rr.Bottom:0})"
+            : "none";
+        string valStr = TryGetPaneScreenRect(row.ValuePane, layoutX, layoutY, rootX, rootY, MinValueHitPaddingY, out var vr)
+            ? $"({vr.Left:0},{vr.Top:0})-({vr.Right:0},{vr.Bottom:0})"
+            : "none";
+        return $"origin={originSource}({layoutX:0},{layoutY:0}), row0Reset={resetStr}, row0Value={valStr}";
     }
 
     private void UpdateHoverVisual(PanelState state, HitTarget next)
