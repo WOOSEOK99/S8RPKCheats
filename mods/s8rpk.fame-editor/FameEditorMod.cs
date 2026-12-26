@@ -14,15 +14,17 @@ public sealed class FameEditorMod : ScriptMod
     protected override void OnLoad()
     {
         logPath = Path.Combine(Context.ModDirectory, "fame-editor.log");
-        WriteLog("모드 로드 시작 (s8rpk.fame-editor 0.1.0)");
+        WriteLog("모드 로드 시작 (무장정보 편집 / s8rpk.fame-editor 0.2.0)");
 
         World.SessionEnded -= OnSessionEnded;
         World.SessionEnded += OnSessionEnded;
+        World.ProtagonistChanged -= OnProtagonistChanged;
+        World.ProtagonistChanged += OnProtagonistChanged;
 
         bridge = new NativeFameBridge();
-        controller = new FamePanelController(bridge, WriteLog);
+        controller = new FamePanelController(bridge, GetProtagonistOfficerId, WriteLog);
         if (!bridge.Install(controller, WriteLog))
-            WriteLog("초기화 실패: 명성 편집 훅을 활성화하지 못했습니다.");
+            WriteLog("초기화 실패: 무장정보 편집 훅을 활성화하지 못했습니다.");
     }
 
     protected override void OnDisabled() => TearDown("비활성화");
@@ -34,9 +36,21 @@ public sealed class FameEditorMod : ScriptMod
         controller?.OnSessionEnded();
     }
 
+    private void OnProtagonistChanged(GameObject protagonist)
+    {
+        controller?.OnSessionEnded();
+    }
+
+    private ushort GetProtagonistOfficerId()
+    {
+        try { return World.Protagonist?.GetComponent<OfficerComponent>()?.Id ?? 0; }
+        catch { return 0; }
+    }
+
     private void TearDown(string reason)
     {
         World.SessionEnded -= OnSessionEnded;
+        World.ProtagonistChanged -= OnProtagonistChanged;
         if (bridge != null)
         {
             bridge.Uninstall();
